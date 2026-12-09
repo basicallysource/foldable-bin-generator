@@ -308,6 +308,23 @@ function FlattenPane({
           <TextField api={api} name="scale" label="extra scale" />
         </Fieldset>
 
+        <Fieldset idx="2b ·" title="separate panels">
+          <CheckField api={api} name="separate_panels" label="cut panels separately" />
+          <Hint>
+            each panel is its own piece; the folds become tab-and-slot joints (tabs on the wall,
+            slots in the floor). Uses the thickness above; no fold lines or fold compensation.
+          </Hint>
+          <TextField api={api} name="joint_tab_width_mm" label="tab width (mm)" />
+          <TextField api={api} name="joint_tab_gap_mm" label="tab gap (mm)" />
+          <TextField api={api} name="joint_tab_depth_factor" label="tab length ×t" />
+          <TextField api={api} name="joint_dovetail_mm" label="tab dovetail (mm)" />
+          <Hint>0 = straight, symmetric tabs; applies to every tab on the panels</Hint>
+          <TextField api={api} name="joint_slot_inset_factor" label="slot inset ×t" />
+          <TextField api={api} name="joint_slot_clearance_mm" label="slot clearance (mm)" />
+          <TextField api={api} name="layout_gap_mm" label="panel spacing (mm)" />
+          <TextField api={api} name="layout_sheet_width_mm" label="sheet width (mm)" />
+        </Fieldset>
+
         <Fieldset idx="3 ·" title="kerf">
           <CheckField api={api} name="kerf_compensate" label="compensate" />
           <TextField api={api} name="kerf_mm" label="kerf (mm)" />

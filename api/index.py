@@ -17,6 +17,8 @@ from binflatten.refold import verify_refold  # noqa: E402
 from binflatten.export import to_svg as stepSvg, to_dxf as stepDxf, to_preview_svg as stepPreview  # noqa: E402
 from binflatten.tester import tester_svg, tester_dxf, tester_preview_svg  # noqa: E402
 
+from separate_panels import SeparateParams, build_separate_pattern  # noqa: E402
+from binflatten.export import build_geometry  # noqa: E402
 from simple_export import toSimpleSvg, toSimpleDxf, toSimplePreview
 
 
@@ -52,6 +54,21 @@ def process(path, params):
     return processStep(path, params)
 
 
+def process_separate(path, params, sep):
+    """Unfold with no fold compensation (nothing folds), then cut each panel
+    on its own with tab/slot joints at the former folds."""
+    import dataclasses
+    if not params.part_name:
+        params.part_name = os.path.splitext(os.path.basename(path))[0]
+    p = dataclasses.replace(params, fold_comp_factor=0.0,
+                            seam_tab_dovetail_mm=sep.joint_dovetail_mm)
+    fp = unfold(load_model(path), p)
+    sfp, warns = build_separate_pattern(fp, p.material_thickness_mm, sep)
+    geom = build_geometry(sfp, p)
+    geom.warnings = [w for w in geom.warnings if 'disconnected pieces' not in w] + warns
+    return sfp, geom
+
+
 def _params_from_form(form) -> FlattenParams:
     # same filtering rev01's app.py used
     return FlattenParams.from_dict({k: form.get(k) for k in form
@@ -80,7 +97,7 @@ def defaults_route():
     tdef = TesterParams().to_dict()
     tdef["dash_values_mm"] = ", ".join(f"{x:g}" for x in tdef["dash_values_mm"])
     tdef["gap_values_mm"] = ", ".join(f"{x:g}" for x in tdef["gap_values_mm"])
-    return jsonify(flatten=FlattenParams().to_dict(), tester=tdef)
+    return jsonify(flatten={**FlattenParams().to_dict(), **SeparateParams().to_dict()}, tester=tdef)
 
 
 @app.route("/api/process", methods=["POST"])
@@ -92,7 +109,11 @@ def process_route():
         params = _params_from_form(request.form)
         if not params.part_name:
             params.part_name = stem
-        fp, geom = process(path, params)
+        sep = SeparateParams.from_dict({k: request.form.get(k) for k in request.form})
+        if sep.separate_panels:
+            fp, geom = process_separate(path, params, sep)
+        else:
+            fp, geom = process(path, params)
         preview = to_preview_svg(fp, geom, params)
         svg = to_svg(geom, params)
         dxf = to_dxf(geom, params)
