@@ -323,6 +323,8 @@ function FlattenPane({
           <Hint>0 = straight, symmetric tabs; applies to every tab on the panels</Hint>
           <TextField api={api} name="joint_slot_inset_factor" label="slot inset ×t" />
           <TextField api={api} name="joint_slot_clearance_mm" label="slot clearance (mm)" />
+          <CheckField api={api} name="layout_align_to_bed" label="align panels to bed" />
+          <Hint>rotates each panel so its bounding box is parallel to the bed edges</Hint>
           <TextField api={api} name="layout_gap_mm" label="panel spacing (mm)" />
           <TextField api={api} name="layout_sheet_width_mm" label="sheet width (mm)" />
         </Fieldset>

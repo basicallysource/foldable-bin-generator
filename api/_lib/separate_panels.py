@@ -45,6 +45,7 @@ class SeparateParams:
     # Tip flare per side, applied to BOTH the fold-joint tabs and the corner
     # seam tabs so every tab on a panel has the same shape. 0 = straight.
     joint_dovetail_mm: float = 0.0
+    layout_align_to_bed: bool = True    # rotate each panel square to the bed
     layout_gap_mm: float = 5.0          # spacing between panels on the sheet
     layout_sheet_width_mm: float = 600.0  # shelf-pack rows wrap at this width
 
@@ -85,6 +86,20 @@ def _tab_spans(lo, hi, width, gap):
     start = lo + (room - pitch_total) / 2.0
     return [(start + i * (width + gap), start + i * (width + gap) + width)
             for i in range(count)]
+
+
+def _align_angle(shape: Polygon) -> float:
+    """Rotation (radians) that makes the shape's minimum-area bounding
+    rectangle axis-parallel, long side along x."""
+    rect = np.array(shape.minimum_rotated_rectangle.exterior.coords)
+    e0, e1 = rect[1] - rect[0], rect[2] - rect[1]
+    e = e0 if np.linalg.norm(e0) >= np.linalg.norm(e1) else e1
+    return -float(np.arctan2(e[1], e[0]))
+
+
+def _rot(pts, ang, about):
+    c, s = np.cos(ang), np.sin(ang)
+    return (np.asarray(pts, float) - about) @ np.array([[c, s], [-s, c]]) + about
 
 
 def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams):
@@ -182,13 +197,21 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
     out = FlatPattern(warnings=list(fp.warnings or []), shell_face_ids=fp.shell_face_ids,
                       root_fid=fp.root_fid, frame=fp.frame)
     for p, shape in items:
+        ring_pts = np.array(shape.exterior.coords[:-1])
+        hole_pts = [np.asarray(r) for r in holes[p.fid] + slots[p.fid]]
+        if sp.layout_align_to_bed:
+            ang = _align_angle(shape)
+            about = np.array(shape.centroid.coords[0])
+            ring_pts = _rot(ring_pts, ang, about)
+            hole_pts = [_rot(r, ang, about) for r in hole_pts]
+            shape = Polygon(ring_pts)
         x0, y0, x1, y1 = shape.bounds
         w, h = x1 - x0, y1 - y0
         if x > 0 and x + w > sp.layout_sheet_width_mm:
             x, y, row_h = 0.0, y + row_h + gap, 0.0
         dx, dy = x - x0, y - y0
-        ring = np.array(shape.exterior.coords[:-1]) + [dx, dy]
-        hole_rings = [np.asarray(r) + [dx, dy] for r in holes[p.fid] + slots[p.fid]]
+        ring = ring_pts + [dx, dy]
+        hole_rings = [r + [dx, dy] for r in hole_pts]
         out.panels.append(Panel2D(p.fid, p.role, ring, np.array(Polygon(ring).centroid.coords[0]), hole_rings))
         x += w + gap
         row_h = max(row_h, h)
