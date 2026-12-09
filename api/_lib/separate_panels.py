@@ -22,12 +22,16 @@ slot is cut square — the tab is thin stock and tilts in it.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, asdict, fields
 
 import numpy as np
 from shapely.geometry import Polygon
 
-from binflatten.unfold import FlatPattern, Panel2D
+import sys
+
+from binflatten.unfold import (FlatPattern, Panel2D, _unit, _apply, _subtract_strip,
+                               _merged_shared_edge, _face_wedge_deg, _largest_piece)
 
 
 @dataclass
@@ -134,30 +138,35 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
             warnings.append(f"joint #{a}/#{b} too short ({hi - lo:.1f} mm) for a tab")
             continue
 
-        depth = t * sp.joint_tab_depth_factor
-        shape = clipped
+        # matching slots in A, inset from A's edge on A's side (+n from the
+        # fold). A tab whose slot would not fit inside A is dropped with it.
+        centre = d + sp.joint_slot_inset_factor * t
+        half_w = t / 2.0 + sp.joint_slot_clearance_mm / 2.0
+        ext = sp.joint_slot_clearance_mm / 2.0
+        fitted = []
         for s0, s1 in spans:
-            dt = sp.joint_dovetail_mm
+            ring = _rect(u, n, np.zeros(2), s0 - ext, s1 + ext, centre - half_w, centre + half_w)
+            if polys[a].buffer(1e-6).contains(Polygon(ring)):
+                fitted.append((s0, s1, ring))
+            else:
+                warnings.append(f"joint #{b}→#{a}: tab at {s0 - lo:.0f} mm dropped "
+                                f"(its slot falls outside #{a})")
+        if not fitted:
+            continue
+
+        depth = t * sp.joint_tab_depth_factor
+        dt = sp.joint_dovetail_mm
+        shape = clipped
+        for s0, s1, ring in fitted:
             if dt > 0:   # symmetric flare toward the tip
                 c = [(s0, d - t - 0.01), (s1, d - t - 0.01),
                      (s1 + dt, d - t + depth), (s0 - dt, d - t + depth)]
-                tab = Polygon([u * a + n * o for a, o in c])
+                tab = Polygon([u * a_ + n * o for a_, o in c])
             else:
                 tab = Polygon(_rect(u, n, np.zeros(2), s0, s1, d - t - 0.01, d - t + depth))
             shape = shape.union(tab)
-        shapes[b] = shape
-
-        # matching slots in A, inset from A's edge on A's side (+n from the fold)
-        centre = d + sp.joint_slot_inset_factor * t
-        half_w = t / 2.0 + sp.joint_slot_clearance_mm / 2.0
-        for s0, s1 in spans:
-            ext = sp.joint_slot_clearance_mm / 2.0
-            ring = _rect(u, n, np.zeros(2), s0 - ext, s1 + ext, centre - half_w, centre + half_w)
-            slot = Polygon(ring)
-            if not polys[a].buffer(1e-6).contains(slot):
-                warnings.append(f"slot for joint #{b}→#{a} falls outside #{a}; skipped")
-                continue
             slots[a].append(ring)
+        shapes[b] = shape
 
     # ---- layout: shelf-pack the pieces ------------------------------------
     items = []
@@ -184,3 +193,119 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
         x += w + gap
         row_h = max(row_h, h)
     return out, warnings
+
+
+# --------------------------------------------------------------------------- #
+# corner-seam tabs                                                              #
+# --------------------------------------------------------------------------- #
+
+def _make_seam_step(sp: SeparateParams):
+    """Replacement for the engine's `_add_seam_tabs` (same signature). Same
+    seam discovery, trim, tab and slot construction, but the tabs use this
+    mode's joint settings and are centred on the free edge's real extent (the
+    engine spaces them at k/(n+1) of the CAD seam, which is off-centre on the
+    trimmed trapezoid walls)."""
+    def step(fp, model, byid, s, params, transforms, to2d, off2d):
+        t = params.material_thickness_mm
+        if t <= 0:
+            return
+        panels = {p.fid: p for p in fp.panels}
+        joined = {(f.panel_a, f.panel_b) for f in fp.folds}
+        joined |= {(b, a) for (a, b) in joined}
+        depth = {fp.root_fid: 0}
+        for f in fp.folds:
+            depth[f.panel_b] = depth.get(f.panel_a, 0) + 1
+
+        def map2(fid, P3):
+            X = _apply(transforms[fid], np.atleast_2d(P3))
+            return to2d(X)[0] + off2d[fid]
+
+        fids = sorted(panels)
+        for i, a in enumerate(fids):
+            for b in fids[i + 1:]:
+                if (a, b) in joined or fp.root_fid in (a, b):
+                    continue
+                seam = _merged_shared_edge(model, byid[a], byid[b])
+                if seam is None:
+                    continue
+                E0, E1 = seam[0] * s, seam[1] * s
+                wedge = _face_wedge_deg(byid[a], byid[b], seam[0], seam[1])
+                tab_fid, slot_fid = ((a, b) if depth.get(a, 99) >= depth.get(b, 99)
+                                     else (b, a))
+
+                pt = panels[tab_fid]
+                A0, A1 = map2(tab_fid, E0), map2(tab_fid, E1)
+                u = _unit(A1 - A0)
+                nrm = np.array([-u[1], u[0]])
+                if np.dot(pt.centroid - (A0 + A1) / 2, nrm) > 0:
+                    nrm = -nrm
+                trim = (params.seam_edge_trim_factor * t /
+                        max(np.sin(np.radians(wedge)), 0.2))
+                if trim > 0:
+                    trimmed = _subtract_strip(pt.poly, A0, A1, nrm, trim, ext=0.05)
+                    if trimmed is not None and len(trimmed) >= 3:
+                        pt.poly = trimmed
+                        pt.centroid = trimmed.mean(0)
+
+                # tab positions: centred on where the trimmed edge really is
+                line = float(nrm @ (A0 - nrm * trim))
+                on_edge = [float(u @ (p - A0)) for p in pt.poly
+                           if abs(float(nrm @ p) - line) < 1e-3]
+                if len(on_edge) < 2:
+                    continue
+                spans = _tab_spans(min(on_edge), max(on_edge),
+                                   sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
+                if not spans:
+                    continue
+
+                tab_d = sp.joint_tab_depth_factor * t
+                dt = max(0.0, sp.joint_dovetail_mm)
+                shape = Polygon(pt.poly, pt.holes).buffer(0)
+                for l0, l1 in spans:
+                    p0, p1 = A0 + u * l0 - nrm * trim, A0 + u * l1 - nrm * trim
+                    shape = shape.union(Polygon([
+                        p0 - nrm * 0.2, p1 - nrm * 0.2,
+                        p1 + u * dt + nrm * tab_d, p0 - u * dt + nrm * tab_d]))
+                shape = _largest_piece(shape)
+                pt.poly = np.array(shape.exterior.coords[:-1])
+                pt.holes = [np.array(r.coords[:-1]) for r in shape.interiors]
+                pt.centroid = pt.poly.mean(0)
+
+                # matching slots, at the same distances along the seam
+                ps = panels[slot_fid]
+                B0, B1 = map2(slot_fid, E0), map2(slot_fid, E1)
+                v = _unit(B1 - B0)
+                bn = np.array([-v[1], v[0]])
+                if np.dot(ps.centroid - (B0 + B1) / 2, bn) < 0:
+                    bn = -bn
+                sd = t + sp.joint_slot_clearance_mm
+                inset = sp.joint_slot_inset_factor * t
+                ext = sp.joint_slot_clearance_mm / 2.0
+                shape = Polygon(ps.poly, ps.holes).buffer(0)
+                for l0, l1 in spans:
+                    c0 = B0 + v * (l0 - ext) + bn * inset
+                    c1 = B0 + v * (l1 + ext) + bn * inset
+                    shape = shape.difference(Polygon([
+                        c0 - bn * sd / 2, c1 - bn * sd / 2,
+                        c1 + bn * sd / 2, c0 + bn * sd / 2]))
+                shape = _largest_piece(shape)
+                ps.poly = np.array(shape.exterior.coords[:-1])
+                ps.holes = [np.array(r.coords[:-1]) for r in shape.interiors]
+                ps.centroid = ps.poly.mean(0)
+    return step
+
+
+# binflatten/__init__ re-exports the unfold *function* over the submodule name
+_unfold = sys.modules["binflatten.unfold"]
+_UNFOLD_LOCK = threading.Lock()
+
+
+def unfold_with_seams(model, params, sp: SeparateParams):
+    """Engine unfold with the seam-tab step swapped for this mode's."""
+    with _UNFOLD_LOCK:
+        original = _unfold._add_seam_tabs
+        _unfold._add_seam_tabs = _make_seam_step(sp)
+        try:
+            return _unfold.unfold(model, params)
+        finally:
+            _unfold._add_seam_tabs = original

@@ -17,7 +17,7 @@ from binflatten.refold import verify_refold  # noqa: E402
 from binflatten.export import to_svg as stepSvg, to_dxf as stepDxf, to_preview_svg as stepPreview  # noqa: E402
 from binflatten.tester import tester_svg, tester_dxf, tester_preview_svg  # noqa: E402
 
-from separate_panels import SeparateParams, build_separate_pattern  # noqa: E402
+from separate_panels import SeparateParams, build_separate_pattern, unfold_with_seams  # noqa: E402
 from binflatten.export import build_geometry  # noqa: E402
 from simple_export import toSimpleSvg, toSimpleDxf, toSimplePreview
 
@@ -60,9 +60,8 @@ def process_separate(path, params, sep):
     import dataclasses
     if not params.part_name:
         params.part_name = os.path.splitext(os.path.basename(path))[0]
-    p = dataclasses.replace(params, fold_comp_factor=0.0,
-                            seam_tab_dovetail_mm=sep.joint_dovetail_mm)
-    fp = unfold(load_model(path), p)
+    p = dataclasses.replace(params, fold_comp_factor=0.0)
+    fp = unfold_with_seams(load_model(path), p, sep)
     sfp, warns = build_separate_pattern(fp, p.material_thickness_mm, sep)
     geom = build_geometry(sfp, p)
     geom.warnings = [w for w in geom.warnings if 'disconnected pieces' not in w] + warns
