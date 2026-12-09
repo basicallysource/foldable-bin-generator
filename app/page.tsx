@@ -426,19 +426,23 @@ function FlattenPane({
               </a>
             </>
           )}
+          {result?.panels && (
+            <div className="panel-dl">
+              <span>download each panel:</span>
+              {result.panels.map((pn) => (
+                <span key={pn.fid} className="panel-dl-item">
+                  {pn.role} #{pn.fid} ({pn.width} × {pn.height} mm)
+                  <a className="dl-big" onClick={() => downloadText(pn.svg, `${pn.name}.svg`)}>
+                    ⬇ SVG
+                  </a>
+                  <a className="dl-big" onClick={() => downloadText(pn.dxf, `${pn.name}.dxf`)}>
+                    ⬇ DXF
+                  </a>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
-        {result?.panels && (
-          <div className="panel-dl">
-            <span>individual panels:</span>
-            {result.panels.map((p) => (
-              <span key={p.fid} className="panel-dl-item">
-                {p.role} #{p.fid} ({p.width} × {p.height} mm)
-                <a onClick={() => downloadText(p.svg, `${p.name}.svg`)}>SVG</a>
-                <a onClick={() => downloadText(p.dxf, `${p.name}.dxf`)}>DXF</a>
-              </span>
-            ))}
-          </div>
-        )}
       </div>
 
       {previewOpen && file && (
