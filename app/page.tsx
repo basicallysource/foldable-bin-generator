@@ -30,6 +30,7 @@ import {
 } from "@/lib/api";
 import { CheckField, Fieldset, Hint, SelectField, TextField } from "@/components/fields";
 import Modal from "@/components/Modal";
+import LayoutEditor, { type Layout } from "@/components/LayoutEditor";
 
 const RefoldViewer = dynamic(() => import("@/components/RefoldViewer"), { ssr: false });
 const CadViewer = dynamic(() => import("@/components/CadViewer"), { ssr: false });
@@ -46,6 +47,15 @@ function useFormValues() {
   return { values, set, setValues };
 }
 type FormApi = ReturnType<typeof useFormValues>;
+
+function parseLayout(s: string | undefined): Layout {
+  try {
+    const v = JSON.parse(s || "{}");
+    return v && typeof v === "object" ? (v as Layout) : {};
+  } catch {
+    return {};
+  }
+}
 
 export default function Page() {
   const [tab, setTab] = useState<Tab>("flatten");
@@ -84,7 +94,10 @@ export default function Page() {
       }
       // per-file defaults: revert the previous file's overridden fields to the
       // global defaults, then apply this file's overrides on top
-      const ov: FormValues = /\.stl$/i.test(f.name) ? { seam_tab_count: "0", overlay_score: "false", shell: "outer", root: "largest" } : defaultOverridesFor(f.name);
+      const ov: FormValues = {
+        ...(/\.stl$/i.test(f.name) ? { seam_tab_count: "0", overlay_score: "false", shell: "outer", root: "largest" } : defaultOverridesFor(f.name)),
+        panel_layout: "{}", // panel ids differ per model: drop manual placement
+      };
       flatten.setValues((p) => {
         const next = { ...p };
         for (const k of Object.keys(activeOverrides.current))
@@ -398,7 +411,17 @@ function FlattenPane({
       <div className="stage">
         <div className={`view droppable${stageDrag ? " over" : ""}`} {...dropProps(setStageDrag)}>
           {result ? (
-            <div className="svgfill" dangerouslySetInnerHTML={{ __html: result.preview }} />
+            result.panels?.length ? (
+              <LayoutEditor
+                panels={result.panels}
+                width={result.width}
+                height={result.height}
+                layout={parseLayout(api.values.panel_layout)}
+                onChange={(l) => api.set("panel_layout", JSON.stringify(l))}
+              />
+            ) : (
+              <div className="svgfill" dangerouslySetInnerHTML={{ __html: result.preview }} />
+            )
           ) : (
             <div className="placeholder">
               drop a bin <b>.step / .stl</b> anywhere here

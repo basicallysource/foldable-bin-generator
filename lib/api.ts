@@ -27,6 +27,13 @@ export interface PanelExport {
   height: number;
   svg: string;
   dxf: string;
+  // layout editor (separate-panels mode): outline + holes in sheet coordinates,
+  // bounding-box centre, and the extra user rotation the server applied
+  outer: number[][];
+  holes: number[][][];
+  cx: number;
+  cy: number;
+  rot: number;
 }
 
 export interface RefoldView {

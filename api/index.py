@@ -66,6 +66,10 @@ def process_separate(path, params, sep):
     fp = unfold_with_seams(load_model(path), p, sep)
     sfp, warns = build_separate_pattern(fp, p.material_thickness_mm, sep)
     geom = build_geometry(sfp, p)
+    # panels may be placed by hand, so the sheet is measured from the origin
+    # (not from the panels' own minimum) to keep editor coordinates stable
+    _, mx = sfp.bounds()
+    geom.width, geom.height = float(mx[0]), float(mx[1])
     geom.warnings = [w for w in geom.warnings if 'disconnected pieces' not in w] + warns
     return sfp, geom
 
@@ -74,7 +78,8 @@ def export_each_panel(sfp, params, stem):
     """One SVG/DXF per panel of a separate-panels pattern, each moved to the
     origin, through the same kerf/export path as the combined sheet."""
     out = []
-    for pan in sfp.panels:
+    for orig in sfp.panels:
+        pan = orig
         shift = -np.asarray(pan.poly).min(0)
         one = FlatPattern(warnings=[], shell_face_ids=sfp.shell_face_ids,
                           root_fid=sfp.root_fid, frame=sfp.frame)
@@ -83,7 +88,15 @@ def export_each_panel(sfp, params, stem):
                                   [h + shift for h in pan.holes]))
         g = build_geometry(one, params)
         name = f"{stem}_{pan.role}_{pan.fid}"
+        lo, hi = np.asarray(orig.poly).min(0), np.asarray(orig.poly).max(0)
         out.append(dict(name=name, role=pan.role, fid=pan.fid,
+                        # for the layout editor: outline + holes in sheet
+                        # coordinates, bounding-box centre, applied rotation
+                        outer=np.round(orig.poly, 2).tolist(),
+                        holes=[np.round(h, 2).tolist() for h in orig.holes],
+                        cx=round(float((lo[0] + hi[0]) / 2), 2),
+                        cy=round(float((lo[1] + hi[1]) / 2), 2),
+                        rot=float(getattr(orig, "user_rot", 0.0)),
                         width=round(g.width, 2), height=round(g.height, 2),
                         svg=stepSvg(g, params), dxf=stepDxf(g, params)))
     return out

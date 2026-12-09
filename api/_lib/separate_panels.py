@@ -22,6 +22,7 @@ slot is cut square — the tab is thin stock and tilts in it.
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass, asdict, fields
 
@@ -52,6 +53,11 @@ class SeparateParams:
     layout_align_to_bed: bool = True    # rotate each panel square to the bed
     layout_gap_mm: float = 5.0          # spacing between panels on the sheet
     layout_sheet_width_mm: float = 600.0  # shelf-pack rows wrap at this width
+    # Manual placement, set by the UI's layout editor: JSON
+    # {"<panel id>": {"rot": degrees clockwise (on top of the bed alignment),
+    #                 "cx": x, "cy": y}}  — cx/cy pin the panel's bounding-box
+    # centre on the sheet; panels without a pin are shelf-packed.
+    panel_layout: str = "{}"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -65,6 +71,8 @@ class SeparateParams:
                 continue
             if known[k] in ("bool", bool):
                 clean[k] = str(v).lower() in ("1", "true", "on", "yes")
+            elif k == "panel_layout":
+                clean[k] = str(v) or "{}"
             else:
                 clean[k] = float(v)
         return cls(**clean)
@@ -232,38 +240,66 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
             slots[a].append(ring)
         shapes[b] = shape
 
-    # ---- layout: shelf-pack the pieces ------------------------------------
-    items = []
+    # ---- layout ------------------------------------------------------------
+    try:
+        manual = json.loads(sp.panel_layout or "{}")
+        if not isinstance(manual, dict):
+            manual = {}
+    except ValueError:
+        manual = {}
+
+    out = FlatPattern(warnings=list(fp.warnings or []), shell_face_ids=fp.shell_face_ids,
+                      root_fid=fp.root_fid, frame=fp.frame)
+    placed = []     # (panel, ring, holes, user_rot, pinned (cx, cy) or None)
     for p in fp.panels:
         shape = shapes[p.fid]
         if shape.geom_type != "Polygon":
             shape = max(shape.geoms, key=lambda g: g.area)
-        items.append((p, shape))
-    items.sort(key=lambda it: -(it[1].bounds[3] - it[1].bounds[1]))
-
-    gap = sp.layout_gap_mm
-    x = y = row_h = 0.0
-    out = FlatPattern(warnings=list(fp.warnings or []), shell_face_ids=fp.shell_face_ids,
-                      root_fid=fp.root_fid, frame=fp.frame)
-    for p, shape in items:
+        m = manual.get(str(p.fid)) or {}
+        user_rot = float(m.get("rot", 0.0) or 0.0)
         ring_pts = np.array(shape.exterior.coords[:-1])
         hole_pts = [np.asarray(r) for r in holes[p.fid] + slots[p.fid]]
-        if sp.layout_align_to_bed:
-            ang = _align_angle(shape)
+        ang = _align_angle(shape) if sp.layout_align_to_bed else 0.0
+        # user rotation is clockwise on screen (y down); _rot's sign is the
+        # opposite, hence the minus
+        ang -= np.radians(user_rot)
+        if ang:
             about = np.array(shape.centroid.coords[0])
             ring_pts = _rot(ring_pts, ang, about)
             hole_pts = [_rot(r, ang, about) for r in hole_pts]
-            shape = Polygon(ring_pts)
-        x0, y0, x1, y1 = shape.bounds
+        pin = (float(m["cx"]), float(m["cy"])) if "cx" in m and "cy" in m else None
+        placed.append((p, ring_pts, hole_pts, user_rot, pin))
+
+    gap = sp.layout_gap_mm
+    x = y = row_h = 0.0
+    # tallest first, so shelf rows pack tightly
+    for p, ring_pts, hole_pts, user_rot, pin in sorted(
+            placed, key=lambda it: -float(np.ptp(it[1][:, 1]))):
+        x0, y0 = ring_pts.min(0)
+        x1, y1 = ring_pts.max(0)
         w, h = x1 - x0, y1 - y0
-        if x > 0 and x + w > sp.layout_sheet_width_mm:
-            x, y, row_h = 0.0, y + row_h + gap, 0.0
-        dx, dy = x - x0, y - y0
+        if pin is not None:
+            # pinned bounding-box centre; keep the piece on the sheet (x, y >= 0)
+            nx, ny = max(pin[0] - w / 2.0, 0.0), max(pin[1] - h / 2.0, 0.0)
+            dx, dy = nx - x0, ny - y0
+        else:
+            if x > 0 and x + w > sp.layout_sheet_width_mm:
+                x, y, row_h = 0.0, y + row_h + gap, 0.0
+            dx, dy = x - x0, y - y0
+            x += w + gap
+            row_h = max(row_h, h)
         ring = ring_pts + [dx, dy]
         hole_rings = [r + [dx, dy] for r in hole_pts]
-        out.panels.append(Panel2D(p.fid, p.role, ring, np.array(Polygon(ring).centroid.coords[0]), hole_rings))
-        x += w + gap
-        row_h = max(row_h, h)
+        pan = Panel2D(p.fid, p.role, ring, np.array(Polygon(ring).centroid.coords[0]), hole_rings)
+        pan.user_rot = user_rot
+        out.panels.append(pan)
+
+    # panels dragged on top of each other would cut through one another
+    shapes_out = [(q.fid, Polygon(q.poly)) for q in out.panels]
+    for i, (fa, pa) in enumerate(shapes_out):
+        for fb, pb in shapes_out[i + 1:]:
+            if pa.intersection(pb).area > 0.5:
+                warnings.append(f"panels #{fa} and #{fb} overlap on the sheet")
     return out, warnings
 
 
