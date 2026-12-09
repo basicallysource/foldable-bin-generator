@@ -427,6 +427,18 @@ function FlattenPane({
             </>
           )}
         </div>
+        {result?.panels && (
+          <div className="panel-dl">
+            <span>individual panels:</span>
+            {result.panels.map((p) => (
+              <span key={p.fid} className="panel-dl-item">
+                {p.role} #{p.fid} ({p.width} × {p.height} mm)
+                <a onClick={() => downloadText(p.svg, `${p.name}.svg`)}>SVG</a>
+                <a onClick={() => downloadText(p.dxf, `${p.name}.dxf`)}>DXF</a>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       {previewOpen && file && (

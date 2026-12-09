@@ -16,6 +16,17 @@ export interface ProcessResult {
   n_folds: number;
   root: number;
   shell_face_ids: number[];
+  panels?: PanelExport[]; // only in separate-panels mode
+}
+
+export interface PanelExport {
+  name: string;
+  role: string;
+  fid: number;
+  width: number;
+  height: number;
+  svg: string;
+  dxf: string;
 }
 
 export interface RefoldView {

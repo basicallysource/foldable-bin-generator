@@ -19,6 +19,8 @@ from binflatten.tester import tester_svg, tester_dxf, tester_preview_svg  # noqa
 
 from separate_panels import SeparateParams, build_separate_pattern, unfold_with_seams  # noqa: E402
 from binflatten.export import build_geometry  # noqa: E402
+from binflatten.unfold import FlatPattern, Panel2D  # noqa: E402
+import numpy as np  # noqa: E402
 from simple_export import toSimpleSvg, toSimpleDxf, toSimplePreview
 
 
@@ -68,6 +70,25 @@ def process_separate(path, params, sep):
     return sfp, geom
 
 
+def export_each_panel(sfp, params, stem):
+    """One SVG/DXF per panel of a separate-panels pattern, each moved to the
+    origin, through the same kerf/export path as the combined sheet."""
+    out = []
+    for pan in sfp.panels:
+        shift = -np.asarray(pan.poly).min(0)
+        one = FlatPattern(warnings=[], shell_face_ids=sfp.shell_face_ids,
+                          root_fid=sfp.root_fid, frame=sfp.frame)
+        one.panels.append(Panel2D(pan.fid, pan.role, pan.poly + shift,
+                                  pan.centroid + shift,
+                                  [h + shift for h in pan.holes]))
+        g = build_geometry(one, params)
+        name = f"{stem}_{pan.role}_{pan.fid}"
+        out.append(dict(name=name, role=pan.role, fid=pan.fid,
+                        width=round(g.width, 2), height=round(g.height, 2),
+                        svg=stepSvg(g, params), dxf=stepDxf(g, params)))
+    return out
+
+
 def _params_from_form(form) -> FlattenParams:
     # same filtering rev01's app.py used
     return FlattenParams.from_dict({k: form.get(k) for k in form
@@ -109,8 +130,10 @@ def process_route():
         if not params.part_name:
             params.part_name = stem
         sep = SeparateParams.from_dict({k: request.form.get(k) for k in request.form})
+        panels = None
         if sep.separate_panels:
             fp, geom = process_separate(path, params, sep)
+            panels = export_each_panel(fp, params, params.part_name)
         else:
             fp, geom = process(path, params)
         preview = to_preview_svg(fp, geom, params)
@@ -132,6 +155,7 @@ def process_route():
         shell_face_ids=fp.shell_face_ids,
         svg=svg,
         dxf=dxf,
+        **({"panels": panels} if panels else {}),
         **({"cut_segments": [{"panels": cut["panels"], "points": cut["points"].tolist()} for cut in geom.cut_segments]} if hasattr(geom, "cut_segments") else {}),
     )
 
