@@ -37,15 +37,15 @@ from binflatten.unfold import (FlatPattern, Panel2D, _unit, _apply, _subtract_st
 @dataclass
 class SeparateParams:
     separate_panels: bool = False       # master switch
-    joint_tab_width_mm: float = 12.0
-    joint_tab_gap_mm: float = 12.0      # target gap between tabs (sets the count)
+    joint_tab_width_mm: float = 10.0
+    joint_tab_gap_mm: float = 40.0      # target gap between tabs (sets the count)
     joint_tab_depth_factor: float = 1.0  # tab length, ×thickness
     joint_slot_inset_factor: float = 1.5  # slot centre from A's edge, ×thickness
     joint_slot_clearance_mm: float = 0.2
     # Tip flare per side, applied to BOTH the fold-joint tabs and the corner
     # seam tabs so every tab on a panel has the same shape. 0 = straight.
     joint_dovetail_mm: float = 0.0
-    layout_gap_mm: float = 6.0          # spacing between panels on the sheet
+    layout_gap_mm: float = 5.0          # spacing between panels on the sheet
     layout_sheet_width_mm: float = 600.0  # shelf-pack rows wrap at this width
 
     def to_dict(self) -> dict:
