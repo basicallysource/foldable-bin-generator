@@ -42,6 +42,10 @@ class SeparateParams:
     joint_tab_depth_factor: float = 1.0  # tab length, ×thickness
     joint_slot_inset_factor: float = 1.5  # slot centre from A's edge, ×thickness
     joint_slot_clearance_mm: float = 0.2
+    # Extra material between each slot and its panel's edge (mm). The slot
+    # keeps the position the wall needs, so the slotted panel GROWS outward by
+    # this much along the joint edge instead.
+    joint_slot_edge_margin_mm: float = 0.0
     # Tip flare per side, applied to BOTH the fold-joint tabs and the corner
     # seam tabs so every tab on a panel has the same shape. 0 = straight.
     joint_dovetail_mm: float = 0.0
@@ -86,6 +90,39 @@ def _tab_spans(lo, hi, width, gap):
     start = lo + (room - pitch_total) / 2.0
     return [(start + i * (width + gap), start + i * (width + gap) + width)
             for i in range(count)]
+
+
+def _edge_extension(shape: Polygon, p0, u, out, m, tol=1e-3):
+    """Quad to union onto `shape` so its straight edge along the line through
+    p0 (direction u) moves `out` (unit, away from the shape) by m. The
+    neighbouring edges are extended along their own direction so the corners
+    stay tidy. None if the shape has no edge on that line."""
+    if m <= 0:
+        return None
+    pts = np.array(shape.exterior.coords[:-1])
+    off = (pts - p0) @ out
+    on = [i for i in range(len(pts)) if abs(off[i]) < tol]
+    if len(on) < 2:
+        return None
+    along = (pts - p0) @ u
+    i0 = min(on, key=lambda i: along[i])
+    i1 = max(on, key=lambda i: along[i])
+
+    def moved(i):
+        n = len(pts)
+        for j in ((i - 1) % n, (i + 1) % n):
+            if off[j] < -tol:                      # neighbour on the panel side
+                w = (pts[j] - pts[i])
+                w = w / np.linalg.norm(w)
+                k = -float(out @ w)               # how fast w climbs toward `out`
+                if k > 0.2:
+                    return pts[i] - w * (m / k)
+        return pts[i] + out * m
+
+    # start the strip a hair inside the panel so the union is one piece
+    # (an exactly shared edge can leave a float-sized gap -> MultiPolygon)
+    lap = 0.02 * out
+    return Polygon([pts[i0] - lap, pts[i1] - lap, moved(i1), moved(i0)])
 
 
 def _align_angle(shape: Polygon) -> float:
@@ -148,6 +185,11 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
             continue
         along = [float(u @ np.asarray(c)) for c in on_edge]
         lo, hi = min(along), max(along)
+        # only where the slot panel's edge exists too (keeps the comb symmetric)
+        apts = np.array(polys[a].exterior.coords[:-1])
+        a_on = [float(u @ c) for c in apts if abs(float(n @ c) - d) < 1e-3]
+        if len(a_on) >= 2:
+            lo, hi = max(lo, min(a_on)), min(hi, max(a_on))
         spans = _tab_spans(lo, hi, sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
         if not spans:
             warnings.append(f"joint #{a}/#{b} too short ({hi - lo:.1f} mm) for a tab")
@@ -158,16 +200,23 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
         centre = d + sp.joint_slot_inset_factor * t
         half_w = t / 2.0 + sp.joint_slot_clearance_mm / 2.0
         ext = sp.joint_slot_clearance_mm / 2.0
+        # grow A outward at the joint edge by the requested edge margin
+        grown = polys[a]
+        grow = _edge_extension(polys[a], p0, u, -n, sp.joint_slot_edge_margin_mm)
+        if grow is not None and grow.is_valid:
+            grown = polys[a].union(grow)
         fitted = []
         for s0, s1 in spans:
             ring = _rect(u, n, np.zeros(2), s0 - ext, s1 + ext, centre - half_w, centre + half_w)
-            if polys[a].buffer(1e-6).contains(Polygon(ring)):
+            if grown.buffer(1e-6).contains(Polygon(ring)):
                 fitted.append((s0, s1, ring))
             else:
                 warnings.append(f"joint #{b}→#{a}: tab at {s0 - lo:.0f} mm dropped "
                                 f"(its slot falls outside #{a})")
         if not fitted:
             continue
+        if grown is not polys[a]:
+            shapes[a] = shapes[a].union(grow)
 
         depth = t * sp.joint_tab_depth_factor
         dt = sp.joint_dovetail_mm
@@ -276,7 +325,16 @@ def _make_seam_step(sp: SeparateParams):
                            if abs(float(nrm @ p) - line) < 1e-3]
                 if len(on_edge) < 2:
                     continue
-                spans = _tab_spans(min(on_edge), max(on_edge),
+                lo, hi = min(on_edge), max(on_edge)
+                ps0 = panels[slot_fid]
+                S0, S1 = map2(slot_fid, E0), map2(slot_fid, E1)
+                sv = _unit(S1 - S0)
+                sn = np.array([-sv[1], sv[0]])
+                s_on = [float(sv @ (q - S0)) for q in ps0.poly
+                        if abs(float(sn @ (q - S0))) < 0.05]
+                if len(s_on) >= 2:
+                    lo, hi = max(lo, min(s_on)), min(hi, max(s_on))
+                spans = _tab_spans(lo, hi,
                                    sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
                 if not spans:
                     continue
@@ -305,6 +363,10 @@ def _make_seam_step(sp: SeparateParams):
                 inset = sp.joint_slot_inset_factor * t
                 ext = sp.joint_slot_clearance_mm / 2.0
                 shape = Polygon(ps.poly, ps.holes).buffer(0)
+                grow = _edge_extension(shape, B0, v, -bn,
+                                       sp.joint_slot_edge_margin_mm, tol=0.05)
+                if grow is not None and grow.is_valid:
+                    shape = shape.union(grow)
                 for l0, l1 in spans:
                     c0 = B0 + v * (l0 - ext) + bn * inset
                     c1 = B0 + v * (l1 + ext) + bn * inset

@@ -322,6 +322,11 @@ function FlattenPane({
           <TextField api={api} name="joint_dovetail_mm" label="tab dovetail (mm)" />
           <Hint>0 = straight, symmetric tabs; applies to every tab on the panels</Hint>
           <TextField api={api} name="joint_slot_inset_factor" label="slot inset ×t" />
+          <TextField api={api} name="joint_slot_edge_margin_mm" label="slot edge margin (mm)" />
+          <Hint>
+            extra material between each slot and its panel edge; the slotted panel grows outward by
+            this much so the slot (and the wall) stays where it is. 0 = off
+          </Hint>
           <TextField api={api} name="joint_slot_clearance_mm" label="slot clearance (mm)" />
           <CheckField api={api} name="layout_align_to_bed" label="align panels to bed" />
           <Hint>rotates each panel so its bounding box is parallel to the bed edges</Hint>
