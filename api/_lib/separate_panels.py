@@ -621,11 +621,12 @@ def build_multi_pattern(models, names, params, sp: SeparateParams):
 
     opts = [JointOpts() for _ in models]
     if fronts:
-        # the dividers join the merged front afterwards, not per bin
+        # every wall joins the merged front afterwards (walls tab into the
+        # front), so no per-bin joints with the front walls at all
         for k, ff in fronts:
-            for (kk, dv) in dividers:
-                if kk == k:
-                    opts[k].skip_pairs.add(frozenset((ff, dv)))
+            for w, _ in walls[k]:
+                if w != ff:
+                    opts[k].skip_pairs.add(frozenset((ff, w)))
     for (j, fb), (k, fa) in owner_of.items():
         opts[k].phase[fa] = 0
         opts[k].centre_floor.add(fa)
@@ -678,7 +679,18 @@ def build_multi_pattern(models, names, params, sp: SeparateParams):
 
     front = None
     if fronts:
-        front, w = _merge_fronts(models, fps, items, fronts, owner_of, t, sp)
+        # walls meeting the front: kept dividers (centred on their line) and
+        # the outer side walls (at the corners)
+        kept = set(owner_of.values())
+        nF, dF = _plane(_face_poly3(models[fronts[0][0]], fronts[0][1]))
+        meets = []
+        for k in range(len(models)):
+            for w, P in walls[k]:
+                if (k, w) in fronts or (k, w) in owner_of:
+                    continue
+                if int((np.abs(P @ nF - dF) < 0.05).sum()) >= 2:
+                    meets.append((k, w, (k, w) in kept))
+        front, w = _merge_fronts(models, fps, items, fronts, meets, t, sp)
         warnings += w
 
     pid = lambda k, fid: fid if k == 0 else fid + 10000 * k
@@ -696,11 +708,13 @@ def build_multi_pattern(models, names, params, sp: SeparateParams):
     return out, warnings + more
 
 
-def _merge_fronts(models, fps, items, fronts, owner_of, t, sp):
-    """Union the bins' front walls (in the first one's 2D frame) and join each
-    divider to the result: the divider's front edge pulls back one thickness
-    (to the front's inner face) and its tabs pass through slots centred on the
-    line where it meets the front. Edits items' dividers in place. Returns
+def _merge_fronts(models, fps, items, fronts, meets, t, sp):
+    """Union the bins' front walls (in the first one's 2D frame) into one
+    piece that only takes SLOTS, and give every wall meeting it TABS: the
+    wall's front edge pulls back to the front's inner face and its tabs pass
+    through the front. `meets` is [(bin, wall fid, centred)]: a divider's
+    slots sit on its line, an outer wall's `joint_slot_inset_factor * t`
+    inside the front's end. Edits items' walls in place. Returns
     ((shape, rings) or None, warnings)."""
     warnings = []
     k0, f0 = fronts[0]
@@ -716,40 +730,43 @@ def _merge_fronts(models, fps, items, fronts, owner_of, t, sp):
     if front.geom_type != "Polygon":
         warnings.append("front walls do not meet on the dividers — kept them separate")
         return None, warnings
+    fc = np.asarray(front.centroid.coords[0])
 
     nF, dF = _plane(_face_poly3(models[k0], f0))
     depth = t * sp.joint_tab_depth_factor
     dt = sp.joint_dovetail_mm
     half_w = t / 2.0 + sp.joint_slot_clearance_mm / 2.0
     ext = sp.joint_slot_clearance_mm / 2.0
-    for (k, fa) in sorted(set(owner_of.values())):
-        # the divider's front edge, in 3D: its vertices on the front plane
+    for k, fa, centred in sorted(meets):
+        # the wall's front edge, in 3D: its vertices on the front plane
         D3 = _face_poly3(models[k], fa)
         on = D3[np.abs(D3 @ nF - dF) < 0.05]
         if len(on) < 2:
-            warnings.append(f"divider #{fa}: no edge on the front wall's plane")
             continue
         axis = _unit(on[-1] - on[0])
         E0, E1 = on[np.argmin(on @ axis)], on[np.argmax(on @ axis)]
         D0, D1 = fps[k].map3to2(fa, [E0, E1])
         F0, F1 = fps[k0].map3to2(f0, [E0, E1])
+        # meeting the front's inner face at the corner angle takes t/sin(angle)
+        nW, _ = _plane(D3)
+        r = t / max(float(np.linalg.norm(np.cross(nW, nF))), 0.2)
 
-        # divider: retract the front edge by t
+        # wall: retract the front edge by r
         role, shape, drings = items[k][fa]
         u = _unit(D1 - D0)
         n = np.array([-u[1], u[0]])
         if (np.asarray(shape.centroid.coords[0]) - (D0 + D1) / 2) @ n > 0:
-            n = -n                              # +n points out of the divider
+            n = -n                              # +n points out of the wall
         d = float(n @ D0)
         big = 1e5
-        keep = Polygon([D0 + u * big - n * t, D0 - u * big - n * t,
+        keep = Polygon([D0 + u * big - n * r, D0 - u * big - n * r,
                         D0 - u * big - n * big, D0 + u * big - n * big])
         clipped = _largest_piece(shape.buffer(0).intersection(keep))
         if clipped is None:
-            warnings.append(f"divider #{fa} vanished retracting its front edge")
+            warnings.append(f"wall #{fa} vanished retracting its front edge")
             continue
         along = [float(u @ (np.asarray(c) - D0)) for c in clipped.exterior.coords
-                 if abs(float(n @ np.asarray(c)) - (d - t)) < 1e-6]
+                 if abs(float(n @ np.asarray(c)) - (d - r)) < 1e-6]
         if len(along) < 2:
             continue
         lo, hi = min(along), max(along)
@@ -757,27 +774,31 @@ def _merge_fronts(models, fps, items, fronts, owner_of, t, sp):
         # edge stops above the floor)
         uF = _unit(F1 - F0)
         nF2 = np.array([-uF[1], uF[0]])
-        cover = LineString([F0 - uF * 1e3, F1 + uF * 1e3]).intersection(front)
+        if (fc - F0) @ nF2 < 0:
+            nF2 = -nF2                          # into the front piece
+        cover = LineString([F0 - uF * 1e3, F1 + uF * 1e3]).intersection(
+            front.buffer(-1e-4))
         pts = np.asarray([c for g in getattr(cover, "geoms", [cover]) for c in g.coords])
         if len(pts):
             lF = (pts - F0) @ uF
             lo, hi = max(lo, float(lF.min())), min(hi, float(lF.max()))
         spans = _tab_spans(lo, hi, sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
+        off = 0.0 if centred else sp.joint_slot_inset_factor * t
 
         new = clipped
         for l0, l1 in spans:
-            # slot in the front, centred on the divider line
-            a0, a1 = F0 + uF * (l0 - ext), F0 + uF * (l1 + ext)
+            a0 = F0 + uF * (l0 - ext) + nF2 * off
+            a1 = F0 + uF * (l1 + ext) + nF2 * off
             slot = np.array([a0 - nF2 * half_w, a1 - nF2 * half_w,
                              a1 + nF2 * half_w, a0 + nF2 * half_w])
             if not front.buffer(1e-6).contains(Polygon(slot)):
-                warnings.append(f"divider #{fa}: front tab at {l0 - lo:.0f} mm dropped "
+                warnings.append(f"{role} #{fa}: front tab at {l0 - lo:.0f} mm dropped "
                                 "(its slot falls outside the front)")
                 continue
             rings.append(slot)
-            # (along the edge from D0, out of the divider from its front edge)
-            c = [(l0, -t - 0.01), (l1, -t - 0.01),
-                 (l1 + dt, -t + depth), (l0 - dt, -t + depth)]
+            # (along the edge from D0, out of the wall from its front edge)
+            c = [(l0, -r - 0.01), (l1, -r - 0.01),
+                 (l1 + dt, -r + depth), (l0 - dt, -r + depth)]
             new = new.union(Polygon([D0 + u * a + n * o for a, o in c]))
         if new.geom_type != "Polygon":
             new = max(new.geoms, key=lambda g: g.area)
