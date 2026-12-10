@@ -24,10 +24,11 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import dataclass, asdict, fields
+from dataclasses import dataclass, asdict, field, fields
 
 import numpy as np
 from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 import sys
 
@@ -76,6 +77,29 @@ class SeparateParams:
             else:
                 clean[k] = float(v)
         return cls(**clean)
+
+
+@dataclass
+class JointOpts:
+    """Per-bin tweaks used when several bins share a floor (see build_multi_pattern).
+    phase:        divider wall fid -> 0/1. Joints whose SLOT panel is that wall
+                  use every other tab of a double-density comb, so the two bins'
+                  front walls never claim the same slot; the divider is centred
+                  on the boundary, so tabs only need to retract/trim t/2 to meet it.
+    skip_floor:   duplicate divider copies that are dropped: no floor joint.
+    centre_floor: the kept divider: its floor slots sit ON the joint line."""
+    phase: dict = field(default_factory=dict)
+    skip_floor: set = field(default_factory=set)
+    centre_floor: set = field(default_factory=set)
+
+
+def _spans_for(lo, hi, sp, phase=None):
+    """Tab spans in [lo, hi]; with a phase, every other span of a comb twice as
+    dense (so each side of a divider keeps roughly the normal pitch)."""
+    if phase is None:
+        return _tab_spans(lo, hi, sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
+    gap = max((sp.joint_tab_gap_mm - sp.joint_tab_width_mm) / 2.0, 2.0)
+    return _tab_spans(lo, hi, sp.joint_tab_width_mm, gap)[phase::2]
 
 
 def _poly_pts(poly: Polygon) -> np.ndarray:
@@ -149,6 +173,16 @@ def _rot(pts, ang, about):
 
 def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams):
     """Return (new FlatPattern with disjoint panels and no folds, warnings)."""
+    items, warnings = _joint_pass(fp, thickness, sp)
+    out, more = _layout(fp, items, sp)
+    return out, warnings + more
+
+
+def _joint_pass(fp: FlatPattern, thickness: float, sp: SeparateParams,
+                opts: JointOpts | None = None):
+    """Turn every fold into a tab/slot joint. Returns ([(fid, role, shape,
+    hole_rings)], warnings) — panels still in the unfold's own 2D frame."""
+    opts = opts or JointOpts()
     t = thickness
     warnings = []
     polys = {p.fid: Polygon(p.poly) for p in fp.panels}
@@ -162,6 +196,13 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
         # floor takes slots; between two walls the deeper (panel_b) takes tabs
         if roles.get(b) == "floor":
             a, b = b, a
+        if roles.get(a) == "floor" and b in opts.skip_floor:
+            continue
+        phase = opts.phase.get(a)
+        centred = roles.get(a) == "floor" and b in opts.centre_floor
+        # how far B's edge pulls back to meet A: a full thickness when A's
+        # slab lies behind the joint line, half when A is a centred divider
+        r = t / 2.0 if phase is not None else t
         p0, p1 = np.asarray(fold.p0, float), np.asarray(fold.p1, float)
         length = np.linalg.norm(p1 - p0)
         if length < 1e-6:
@@ -174,9 +215,9 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
             n = -n
         d = float(n @ p0)
 
-        # retract B's joint edge by t: clip to n·x <= d - t
+        # retract B's joint edge by r: clip to n·x <= d - r
         big = 1e5
-        keep = Polygon([p0 + u * big - n * t, p0 - u * big - n * t,
+        keep = Polygon([p0 + u * big - n * r, p0 - u * big - n * r,
                         p0 - u * big - n * big, p0 + u * big - n * big])
         clipped = shapes[b].buffer(0).intersection(keep)
         if clipped.geom_type != "Polygon":
@@ -187,7 +228,7 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
             clipped = max(pieces, key=lambda g: g.area)
         # extent of the retracted edge along u
         on_edge = [c for c in clipped.exterior.coords
-                   if abs(n @ np.asarray(c) - (d - t)) < 1e-6]
+                   if abs(n @ np.asarray(c) - (d - r)) < 1e-6]
         if len(on_edge) < 2:
             warnings.append(f"no retracted edge on #{b} for joint with #{a}")
             continue
@@ -198,25 +239,29 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
         a_on = [float(u @ c) for c in apts if abs(float(n @ c) - d) < 1e-3]
         if len(a_on) >= 2:
             lo, hi = max(lo, min(a_on)), min(hi, max(a_on))
-        spans = _tab_spans(lo, hi, sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
+        spans = _spans_for(lo, hi, sp, phase)
         if not spans:
             warnings.append(f"joint #{a}/#{b} too short ({hi - lo:.1f} mm) for a tab")
             continue
 
         # matching slots in A, inset from A's edge on A's side (+n from the
         # fold). A tab whose slot would not fit inside A is dropped with it.
-        centre = d + sp.joint_slot_inset_factor * t
+        # (a centred divider stands ON the line, so its slot does too)
+        centre = d if centred else d + sp.joint_slot_inset_factor * t
         half_w = t / 2.0 + sp.joint_slot_clearance_mm / 2.0
         ext = sp.joint_slot_clearance_mm / 2.0
         # grow A outward at the joint edge by the requested edge margin
         grown = polys[a]
-        grow = _edge_extension(polys[a], p0, u, -n, sp.joint_slot_edge_margin_mm)
+        grow = None if centred else _edge_extension(
+            polys[a], p0, u, -n, sp.joint_slot_edge_margin_mm)
         if grow is not None and grow.is_valid:
             grown = polys[a].union(grow)
         fitted = []
         for s0, s1 in spans:
             ring = _rect(u, n, np.zeros(2), s0 - ext, s1 + ext, centre - half_w, centre + half_w)
-            if grown.buffer(1e-6).contains(Polygon(ring)):
+            # a centred slot straddles this floor's edge; the neighbouring
+            # bin's floor supplies the other half once the floors are merged
+            if centred or grown.buffer(1e-6).contains(Polygon(ring)):
                 fitted.append((s0, s1, ring))
             else:
                 warnings.append(f"joint #{b}→#{a}: tab at {s0 - lo:.0f} mm dropped "
@@ -231,16 +276,30 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
         shape = clipped
         for s0, s1, ring in fitted:
             if dt > 0:   # symmetric flare toward the tip
-                c = [(s0, d - t - 0.01), (s1, d - t - 0.01),
-                     (s1 + dt, d - t + depth), (s0 - dt, d - t + depth)]
+                c = [(s0, d - r - 0.01), (s1, d - r - 0.01),
+                     (s1 + dt, d - r + depth), (s0 - dt, d - r + depth)]
                 tab = Polygon([u * a_ + n * o for a_, o in c])
             else:
-                tab = Polygon(_rect(u, n, np.zeros(2), s0, s1, d - t - 0.01, d - t + depth))
+                tab = Polygon(_rect(u, n, np.zeros(2), s0, s1, d - r - 0.01, d - r + depth))
             shape = shape.union(tab)
             slots[a].append(ring)
         shapes[b] = shape
 
-    # ---- layout ------------------------------------------------------------
+    items = []
+    for p in fp.panels:
+        shape = shapes[p.fid]
+        if shape.geom_type != "Polygon":
+            shape = max(shape.geoms, key=lambda g: g.area)
+        items.append((p.fid, p.role, shape, holes[p.fid] + slots[p.fid]))
+    return items, warnings
+
+
+def _layout(fp: FlatPattern, items, sp: SeparateParams):
+    """Rotate (bed alignment + the user's extra angle) and place every piece:
+    pinned ones at their pinned centre, the rest shelf-packed. `items` is
+    [(fid, role, shape, hole_rings)]. Returns (FlatPattern, warnings)."""
+    warnings = []
+
     try:
         manual = json.loads(sp.panel_layout or "{}")
         if not isinstance(manual, dict):
@@ -251,14 +310,12 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
     out = FlatPattern(warnings=list(fp.warnings or []), shell_face_ids=fp.shell_face_ids,
                       root_fid=fp.root_fid, frame=fp.frame)
     placed = []     # (panel, ring, holes, user_rot, pinned (cx, cy) or None)
-    for p in fp.panels:
-        shape = shapes[p.fid]
-        if shape.geom_type != "Polygon":
-            shape = max(shape.geoms, key=lambda g: g.area)
-        m = manual.get(str(p.fid)) or {}
+    for fid, role, shape, rings in items:
+        p = Panel2D(fid, role, np.zeros((0, 2)), np.zeros(2))
+        m = manual.get(str(fid)) or {}
         user_rot = float(m.get("rot", 0.0) or 0.0)
         ring_pts = np.array(shape.exterior.coords[:-1])
-        hole_pts = [np.asarray(r) for r in holes[p.fid] + slots[p.fid]]
+        hole_pts = [np.asarray(r) for r in rings]
         ang = _align_angle(shape) if sp.layout_align_to_bed else 0.0
         # user rotation is clockwise on screen (y down); _rot's sign is the
         # opposite, hence the minus
@@ -303,17 +360,23 @@ def build_separate_pattern(fp: FlatPattern, thickness: float, sp: SeparateParams
     return out, warnings
 
 
+
+
 # --------------------------------------------------------------------------- #
 # corner-seam tabs                                                              #
 # --------------------------------------------------------------------------- #
 
-def _make_seam_step(sp: SeparateParams):
+def _make_seam_step(sp: SeparateParams, opts: JointOpts | None = None, capture=None):
     """Replacement for the engine's `_add_seam_tabs` (same signature). Same
     seam discovery, trim, tab and slot construction, but the tabs use this
     mode's joint settings and are centred on the free edge's real extent (the
     engine spaces them at k/(n+1) of the CAD seam, which is off-centre on the
     trimmed trapezoid walls)."""
+    opts = opts or JointOpts()
+
     def step(fp, model, byid, s, params, transforms, to2d, off2d):
+        if capture is not None:                 # 3D -> 2D maps, for shared floors
+            capture.update(transforms=transforms, to2d=to2d, off2d=off2d)
         t = params.material_thickness_mm
         if t <= 0:
             return
@@ -347,8 +410,11 @@ def _make_seam_step(sp: SeparateParams):
                 nrm = np.array([-u[1], u[0]])
                 if np.dot(pt.centroid - (A0 + A1) / 2, nrm) > 0:
                     nrm = -nrm
+                phase = opts.phase.get(slot_fid)
                 trim = (params.seam_edge_trim_factor * t /
                         max(np.sin(np.radians(wedge)), 0.2))
+                if phase is not None:           # centred divider: meet it at t/2
+                    trim /= 2.0
                 if trim > 0:
                     trimmed = _subtract_strip(pt.poly, A0, A1, nrm, trim, ext=0.05)
                     if trimmed is not None and len(trimmed) >= 3:
@@ -370,8 +436,7 @@ def _make_seam_step(sp: SeparateParams):
                         if abs(float(sn @ (q - S0))) < 0.05]
                 if len(s_on) >= 2:
                     lo, hi = max(lo, min(s_on)), min(hi, max(s_on))
-                spans = _tab_spans(lo, hi,
-                                   sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
+                spans = _spans_for(lo, hi, sp, phase)
                 if not spans:
                     continue
 
@@ -421,12 +486,161 @@ _unfold = sys.modules["binflatten.unfold"]
 _UNFOLD_LOCK = threading.Lock()
 
 
-def unfold_with_seams(model, params, sp: SeparateParams):
-    """Engine unfold with the seam-tab step swapped for this mode's."""
+def unfold_with_seams(model, params, sp: SeparateParams, opts: JointOpts | None = None):
+    """Engine unfold with the seam-tab step swapped for this mode's. The result
+    carries `map3to2(fid, X)`: CAD points (mm) -> that panel's final 2D."""
+    cap = {}
     with _UNFOLD_LOCK:
         original = _unfold._add_seam_tabs
-        _unfold._add_seam_tabs = _make_seam_step(sp)
+        _unfold._add_seam_tabs = _make_seam_step(sp, opts, cap)
         try:
-            return _unfold.unfold(model, params)
+            fp = _unfold.unfold(model, params)
         finally:
             _unfold._add_seam_tabs = original
+    if cap:
+        shift = np.asarray(fp.frame.get("shift", np.zeros(2)))
+
+        def map3to2(fid, X):
+            X = np.atleast_2d(np.asarray(X, float))
+            return (np.atleast_2d(cap["to2d"](_apply(cap["transforms"][fid], X)))
+                    + cap["off2d"][fid] + shift)
+        fp.map3to2 = map3to2
+    return fp
+
+
+# --------------------------------------------------------------------------- #
+# several bins on one shared floor                                              #
+# --------------------------------------------------------------------------- #
+# The built-in bins are exported in machine coordinates: neighbouring bins'
+# floors are coplanar and butt edge to edge, and their touching side walls lie
+# on the same plane. So a multi-compartment bin is the bins' floors merged into
+# one piece, with each back-to-back wall pair replaced by ONE divider centred
+# on the shared plane. Every other wall stays its own piece.
+
+def _face_poly3(model, fid):
+    f = next(f for f in model.faces if f.fid == fid)
+    return np.asarray(f.outer, float) * model.unit_scale_to_mm
+
+
+def _plane(P):
+    n = np.cross(P[1] - P[0], P[2] - P[0])
+    for i in range(3, len(P)):              # first non-degenerate triple
+        if np.linalg.norm(n) > 1e-6:
+            break
+        n = np.cross(P[i - 1] - P[0], P[i] - P[0])
+    n = n / np.linalg.norm(n)
+    return n, float(n @ P[0])
+
+
+def _same_wall(P, Q, tol=0.05):
+    """Do two CAD faces lie on one plane and largely cover each other?"""
+    n, d = _plane(P)
+    m, e = _plane(Q)
+    dot = float(n @ m)
+    if abs(dot) < 0.9999 or abs(d - np.sign(dot) * e) > tol:
+        return False
+    u = _unit(P[1] - P[0])
+    v = np.cross(n, u)
+    a = Polygon(np.column_stack([P @ u, P @ v])).buffer(0)
+    b = Polygon(np.column_stack([Q @ u, Q @ v])).buffer(0)
+    return a.intersection(b).area > 0.5 * min(a.area, b.area)
+
+
+def _fit_2d(P, Q):
+    """Orthogonal map (rotation, or reflection when the two 2D frames are
+    mirrored) taking points P onto Q. Returns (f, max residual)."""
+    pc, qc = P.mean(0), Q.mean(0)
+    U, _, Vt = np.linalg.svd((P - pc).T @ (Q - qc))
+    best = None
+    for flip in (1.0, -1.0):
+        D = np.diag([1.0, flip])
+        R = Vt.T @ D @ U.T
+        err = float(np.abs((P - pc) @ R.T + qc - Q).max())
+        if best is None or err < best[1]:
+            best = (R, err)
+    R, err = best
+    return (lambda X: (np.asarray(X, float) - pc) @ R.T + qc), err
+
+
+def build_multi_pattern(models, names, params, sp: SeparateParams):
+    """Several bins -> one shared floor + all walls as separate pieces, with
+    shared dividers. Returns (FlatPattern, warnings)."""
+    t = params.material_thickness_mm
+    warnings = []
+
+    # pass 1: which panels each bin has, and which walls two bins share
+    first = [unfold_with_seams(m, params, sp) for m in models]
+    walls = [[(q.fid, _face_poly3(models[k], q.fid)) for q in first[k].panels
+              if q.role == "wall"] for k in range(len(models))]
+    owner_of = {}                           # (j, fid) -> (k, fid) it duplicates
+    for k in range(len(models)):
+        for j in range(k + 1, len(models)):
+            for fa, P in walls[k]:
+                for fb, Q in walls[j]:
+                    if (j, fb) not in owner_of and (k, fa) not in owner_of \
+                            and _same_wall(P, Q):
+                        owner_of[(j, fb)] = (k, fa)
+    if not owner_of:
+        warnings.append("no shared walls found between the bins — are they "
+                        "exported in the same machine coordinates?")
+
+    opts = [JointOpts() for _ in models]
+    for (j, fb), (k, fa) in owner_of.items():
+        opts[k].phase[fa] = 0
+        opts[k].centre_floor.add(fa)
+        opts[j].phase[fb] = 1
+        opts[j].skip_floor.add(fb)
+
+    # pass 2: joints per bin, with the divider rules
+    fps, items = [], []
+    for k, m in enumerate(models):
+        fp = unfold_with_seams(m, params, sp, opts[k])
+        it, w = _joint_pass(fp, t, sp, opts[k])
+        warnings += [f"{names[k]}: {x}" for x in w + (fp.warnings or [])]
+        fps.append(fp)
+        items.append({fid: (role, shape, rings) for fid, role, shape, rings in it})
+
+    def floor_of(k):
+        return next(q.fid for q in fps[k].panels if q.role == "floor")
+
+    # merged floor, in bin 0's floor frame
+    f0 = floor_of(0)
+    floors, floor_rings = [], []
+    for k in range(len(models)):
+        fk = floor_of(k)
+        P3 = _face_poly3(models[k], fk)
+        T, err = _fit_2d(fps[k].map3to2(fk, P3), fps[0].map3to2(f0, P3))
+        if err > 0.05:
+            warnings.append(f"{names[k]}: floor is not coplanar with "
+                            f"{names[0]}'s (fit error {err:.2f} mm)")
+        _, shape, rings = items[k][fk]
+        floors.append(Polygon(T(np.asarray(shape.exterior.coords))).buffer(0))
+        floor_rings += [T(r) for r in rings]
+    weld = 1e-3
+    floor = unary_union(floors).buffer(weld, join_style=2).buffer(-weld, join_style=2)
+    if floor.geom_type != "Polygon":
+        warnings.append("the bins' floors do not touch — kept the largest piece")
+        floor = max(floor.geoms, key=lambda g: g.area)
+
+    # dividers: the kept copy also gets the slots cut into the dropped copy
+    # (they hold the neighbouring bin's front-wall tabs)
+    for (j, fb), (k, fa) in owner_of.items():
+        P3 = _face_poly3(models[k], fa)
+        T, err = _fit_2d(fps[j].map3to2(fb, P3), fps[k].map3to2(fa, P3))
+        role, shape, rings = items[k][fa]
+        extra = [T(r) for r in items[j][fb][2]]
+        for r in extra:
+            if any(Polygon(r).intersection(Polygon(o)).area > 1e-3 for o in rings):
+                warnings.append(f"divider #{fa}: slots from both bins collide")
+                break
+        items[k][fa] = ("divider", shape, rings + extra)
+
+    pid = lambda k, fid: fid if k == 0 else fid + 10000 * k
+    merged = [(f0, "floor", floor, floor_rings)]
+    for k in range(len(models)):
+        for fid, (role, shape, rings) in items[k].items():
+            if role == "floor" or (k, fid) in owner_of:
+                continue
+            merged.append((pid(k, fid), role, shape, rings))
+    out, more = _layout(fps[0], merged, sp)
+    return out, warnings + more

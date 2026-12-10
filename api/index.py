@@ -17,7 +17,7 @@ from binflatten.refold import verify_refold  # noqa: E402
 from binflatten.export import to_svg as stepSvg, to_dxf as stepDxf, to_preview_svg as stepPreview  # noqa: E402
 from binflatten.tester import tester_svg, tester_dxf, tester_preview_svg  # noqa: E402
 
-from separate_panels import SeparateParams, build_separate_pattern, unfold_with_seams  # noqa: E402
+from separate_panels import SeparateParams, build_separate_pattern, build_multi_pattern, unfold_with_seams  # noqa: E402
 from binflatten.export import build_geometry  # noqa: E402
 from binflatten.unfold import FlatPattern, Panel2D  # noqa: E402
 import numpy as np  # noqa: E402
@@ -74,6 +74,23 @@ def process_separate(path, params, sep):
     return sfp, geom
 
 
+def process_multi(paths, stems, params, sep):
+    """Several bins (STEP, machine coordinates) -> one shared floor + every
+    wall as its own piece, back-to-back walls merged into dividers."""
+    import dataclasses
+    if any(not p.lower().endswith((".step", ".stp")) for p in paths):
+        raise ValueError("combined bins need STEP files (STL is single-bin only)")
+    if not params.part_name:
+        params.part_name = "+".join(stems)
+    p = dataclasses.replace(params, fold_comp_factor=0.0)
+    sfp, warns = build_multi_pattern([load_model(x) for x in paths], stems, p, sep)
+    geom = build_geometry(sfp, p)
+    _, mx = sfp.bounds()
+    geom.width, geom.height = float(mx[0]), float(mx[1])
+    geom.warnings = [w for w in geom.warnings if "disconnected pieces" not in w] + warns
+    return sfp, geom
+
+
 def export_each_panel(sfp, params, stem):
     """One SVG/DXF per panel of a separate-panels pattern, each moved to the
     origin, through the same kerf/export path as the combined sheet."""
@@ -123,6 +140,27 @@ def _save_step_upload():
     return path, os.path.splitext(os.path.basename(f.filename))[0], None
 
 
+def _save_uploads():
+    """All uploaded files (one bin, or several for a combined bin). Returns
+    ([path], [stem], error_response)."""
+    files = [f for f in request.files.getlist("file") if f and f.filename]
+    if not files:
+        return [], [], (jsonify(error="no file"), 400)
+    paths, stems = [], []
+    for f in files:
+        ext = os.path.splitext(f.filename)[1].lower()
+        if ext not in (".step", ".stp", ".stl"):
+            for x in paths:
+                os.unlink(x)
+            return [], [], (jsonify(error=f"unsupported '{ext}'; upload STEP or a floor-down faceted open-bin STL"), 400)
+        fd, path = tempfile.mkstemp(suffix=ext)
+        with os.fdopen(fd, "wb") as out:
+            out.write(f.read())
+        paths.append(path)
+        stems.append(os.path.splitext(os.path.basename(f.filename))[0])
+    return paths, stems, None
+
+
 @app.route("/api/defaults")
 def defaults_route():
     """Parameter defaults straight from the dataclasses — the UI builds its
@@ -135,27 +173,34 @@ def defaults_route():
 
 @app.route("/api/process", methods=["POST"])
 def process_route():
-    path, stem, err = _save_step_upload()
+    paths, stems, err = _save_uploads()
     if err:
         return err
     try:
         params = _params_from_form(request.form)
-        if not params.part_name:
-            params.part_name = stem
         sep = SeparateParams.from_dict({k: request.form.get(k) for k in request.form})
         panels = None
-        if sep.separate_panels:
-            fp, geom = process_separate(path, params, sep)
+        if len(paths) > 1:
+            # combined bin: shared floor, so the panels are always separate
+            fp, geom = process_multi(paths, stems, params, sep)
             panels = export_each_panel(fp, params, params.part_name)
         else:
-            fp, geom = process(path, params)
+            path, stem = paths[0], stems[0]
+            if not params.part_name:
+                params.part_name = stem
+            if sep.separate_panels:
+                fp, geom = process_separate(path, params, sep)
+                panels = export_each_panel(fp, params, params.part_name)
+            else:
+                fp, geom = process(path, params)
         preview = to_preview_svg(fp, geom, params)
         svg = to_svg(geom, params)
         dxf = to_dxf(geom, params)
     except Exception as e:  # surface geometry errors to the UI
         return jsonify(error=f"{type(e).__name__}: {e}"), 500
     finally:
-        os.unlink(path)
+        for x in paths:
+            os.unlink(x)
 
     return jsonify(
         preview=preview,

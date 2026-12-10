@@ -20,7 +20,7 @@ interface Props {
   onChange: (next: Layout) => void;
 }
 
-const FILL: Record<string, string> = { floor: "#1f3a5f", wall: "#3a2f1f" };
+const FILL: Record<string, string> = { floor: "#1f3a5f", wall: "#3a2f1f", divider: "#2f3a1f" };
 const norm = (deg: number) => ((((deg + 180) % 360) + 360) % 360) - 180;
 
 const ring = (pts: number[][]) =>

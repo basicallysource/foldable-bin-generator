@@ -87,10 +87,15 @@ export interface Defaults {
   tester: Record<string, string | number | boolean>;
 }
 
-async function postForm<T>(url: string, values: FormValues, file?: File): Promise<T> {
+async function postForm<T>(
+  url: string,
+  values: FormValues,
+  file?: File,
+  extra: File[] = []
+): Promise<T> {
   const fd = new FormData();
   for (const [k, v] of Object.entries(values)) fd.append(k, v);
-  if (file) fd.append("file", file, file.name);
+  for (const f of file ? [file, ...extra] : []) fd.append("file", f, f.name);
   let r: Response;
   try {
     r = await fetch(url, { method: "POST", body: fd });
@@ -108,8 +113,9 @@ export const getDefaults = async (): Promise<Defaults> => {
   return r.json();
 };
 
-export const processStep = (file: File, v: FormValues) =>
-  postForm<ProcessResult>("/api/process", v, file);
+/** `extra` files make a combined bin: one shared floor, dividers between. */
+export const processStep = (file: File, v: FormValues, extra: File[] = []) =>
+  postForm<ProcessResult>("/api/process", v, file, extra);
 
 export const refoldStep = (file: File, v: FormValues) =>
   postForm<RefoldReport>("/api/refold", v, file);
@@ -127,6 +133,16 @@ export const BUILTIN_BINS = [
   "bin_third_left.step",
   "bin_third_center.step",
   "bin_third_right.step",
+];
+
+/** Built-in combined bins: neighbouring bins on one shared floor, with a
+    single divider wherever two bins' side walls meet (separate panels). */
+export const BUILTIN_COMBOS: { label: string; files: string[] }[] = [
+  { label: "halves: left + right", files: ["bin_half_left.step", "bin_half_right.step"] },
+  {
+    label: "thirds: left + center + right",
+    files: ["bin_third_left.step", "bin_third_center.step", "bin_third_right.step"],
+  },
 ];
 
 /** Per-file default parameter overrides. When a model with one of these file
