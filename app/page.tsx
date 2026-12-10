@@ -390,6 +390,11 @@ function FlattenPane({
             this much so the slot (and the wall) stays where it is. 0 = off
           </Hint>
           <TextField api={api} name="joint_slot_clearance_mm" label="slot clearance (mm)" />
+          <CheckField api={api} name="combine_front" label="one-piece front (combined bins)" />
+          <Hint>
+            combined bins: the front is a single piece with slots for the dividers&apos; tabs and tabs
+            into the outer walls; off = one front wall per bin
+          </Hint>
           <CheckField api={api} name="layout_align_to_bed" label="align panels to bed" />
           <Hint>rotates each panel so its bounding box is parallel to the bed edges</Hint>
           <TextField api={api} name="layout_gap_mm" label="panel spacing (mm)" />
