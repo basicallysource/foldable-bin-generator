@@ -30,7 +30,8 @@ FROZEN_MANIFEST = {
     "export.py": "6c25aaef55146cda9bc60b4a055d1774b903f3d4397c82a506dafd9c3010cb37",
     "params.py": "0b4d233e85717f760d48a0e3e283a8d817776c5eacdcfb471ca6b07a56a890e4",
     "pipeline.py": "264cf8bb28c6daa862af78ffde5f40224de02d38fc22218cbd84f008f73f65c7",
-    "refold.py": "109d0bc145e56c8917ea61e7b20efbad15ba71c6b2cbab1dc1ddcacb92cd33a0",
+    # 2026-12-11: refold silhouettes skip zero-area (edge-on) faces
+    "refold.py": "4a3745638b14b0af090ea50eb2f82e0852604ee275995bdb384789f9c9592ce3",
     "step_io.py": "48a0356f495bee5fbdb2cdd861e78c5888116aa0e06436dfe75451ad13372531",
     "tester.py": "50fc963b611cbb3a8e8e37edc085eccd8d06e4d352c900bc487df1cdb6de7cb4",
     "unfold.py": "4d6f4ee401940dcac0fb830d0852dbbca101cd91b35b7ca1ad2efccab2f1ac35",

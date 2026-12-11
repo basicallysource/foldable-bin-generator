@@ -156,7 +156,10 @@ def _silhouette(rings, a, b):
         if len(q) < 3:
             continue
         pg = Polygon(q).buffer(0)
-        if not pg.is_empty:
+        # a face seen edge-on projects to a zero-area sliver: it adds nothing
+        # to the shadow, and GEOS builds union such slivers differently (on
+        # x86_64 one made unary_union drop the real faces beside it)
+        if pg.area > 1e-6:
             polys.append(pg)
     sil = unary_union(polys)
     # close hairline gaps between adjacent faces/slabs
