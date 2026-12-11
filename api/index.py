@@ -17,6 +17,10 @@ from binflatten.refold import verify_refold  # noqa: E402
 from binflatten.export import to_svg as stepSvg, to_dxf as stepDxf, to_preview_svg as stepPreview  # noqa: E402
 from binflatten.tester import tester_svg, tester_dxf, tester_preview_svg  # noqa: E402
 
+from separate_panels import SeparateParams, build_separate_pattern, build_multi_pattern, unfold_with_seams  # noqa: E402
+from binflatten.export import build_geometry  # noqa: E402
+from binflatten.unfold import FlatPattern, Panel2D  # noqa: E402
+import numpy as np  # noqa: E402
 from simple_export import toSimpleSvg, toSimpleDxf, toSimplePreview
 
 
@@ -52,6 +56,75 @@ def process(path, params):
     return processStep(path, params)
 
 
+def process_separate(path, params, sep):
+    """Unfold with no fold compensation (nothing folds), then cut each panel
+    on its own with tab/slot joints at the former folds."""
+    import dataclasses
+    if not params.part_name:
+        params.part_name = os.path.splitext(os.path.basename(path))[0]
+    p = dataclasses.replace(params, fold_comp_factor=0.0)
+    model = load_model(path)
+    if path.lower().endswith((".step", ".stp")):
+        # same construction as combined bins: the front takes only slots, the
+        # side walls tab into it (corner cross-section joints)
+        sfp, warns = build_multi_pattern([model], [params.part_name], p, sep)
+    else:
+        fp = unfold_with_seams(model, p, sep)
+        sfp, warns = build_separate_pattern(fp, p.material_thickness_mm, sep)
+    geom = build_geometry(sfp, p)
+    # panels may be placed by hand, so the sheet is measured from the origin
+    # (not from the panels' own minimum) to keep editor coordinates stable
+    _, mx = sfp.bounds()
+    geom.width, geom.height = float(mx[0]), float(mx[1])
+    geom.warnings = [w for w in geom.warnings if 'disconnected pieces' not in w] + warns
+    return sfp, geom
+
+
+def process_multi(paths, stems, params, sep):
+    """Several bins (STEP, machine coordinates) -> one shared floor + every
+    wall as its own piece, back-to-back walls merged into dividers."""
+    import dataclasses
+    if any(not p.lower().endswith((".step", ".stp")) for p in paths):
+        raise ValueError("combined bins need STEP files (STL is single-bin only)")
+    if not params.part_name:
+        params.part_name = "+".join(stems)
+    p = dataclasses.replace(params, fold_comp_factor=0.0)
+    sfp, warns = build_multi_pattern([load_model(x) for x in paths], stems, p, sep)
+    geom = build_geometry(sfp, p)
+    _, mx = sfp.bounds()
+    geom.width, geom.height = float(mx[0]), float(mx[1])
+    geom.warnings = [w for w in geom.warnings if "disconnected pieces" not in w] + warns
+    return sfp, geom
+
+
+def export_each_panel(sfp, params, stem):
+    """One SVG/DXF per panel of a separate-panels pattern, each moved to the
+    origin, through the same kerf/export path as the combined sheet."""
+    out = []
+    for orig in sfp.panels:
+        pan = orig
+        shift = -np.asarray(pan.poly).min(0)
+        one = FlatPattern(warnings=[], shell_face_ids=sfp.shell_face_ids,
+                          root_fid=sfp.root_fid, frame=sfp.frame)
+        one.panels.append(Panel2D(pan.fid, pan.role, pan.poly + shift,
+                                  pan.centroid + shift,
+                                  [h + shift for h in pan.holes]))
+        g = build_geometry(one, params)
+        name = f"{stem}_{pan.role}_{pan.fid}"
+        lo, hi = np.asarray(orig.poly).min(0), np.asarray(orig.poly).max(0)
+        out.append(dict(name=name, role=pan.role, fid=pan.fid,
+                        # for the layout editor: outline + holes in sheet
+                        # coordinates, bounding-box centre, applied rotation
+                        outer=np.round(orig.poly, 2).tolist(),
+                        holes=[np.round(h, 2).tolist() for h in orig.holes],
+                        cx=round(float((lo[0] + hi[0]) / 2), 2),
+                        cy=round(float((lo[1] + hi[1]) / 2), 2),
+                        rot=float(getattr(orig, "user_rot", 0.0)),
+                        width=round(g.width, 2), height=round(g.height, 2),
+                        svg=stepSvg(g, params), dxf=stepDxf(g, params)))
+    return out
+
+
 def _params_from_form(form) -> FlattenParams:
     # same filtering rev01's app.py used
     return FlattenParams.from_dict({k: form.get(k) for k in form
@@ -73,6 +146,27 @@ def _save_step_upload():
     return path, os.path.splitext(os.path.basename(f.filename))[0], None
 
 
+def _save_uploads():
+    """All uploaded files (one bin, or several for a combined bin). Returns
+    ([path], [stem], error_response)."""
+    files = [f for f in request.files.getlist("file") if f and f.filename]
+    if not files:
+        return [], [], (jsonify(error="no file"), 400)
+    paths, stems = [], []
+    for f in files:
+        ext = os.path.splitext(f.filename)[1].lower()
+        if ext not in (".step", ".stp", ".stl"):
+            for x in paths:
+                os.unlink(x)
+            return [], [], (jsonify(error=f"unsupported '{ext}'; upload STEP or a floor-down faceted open-bin STL"), 400)
+        fd, path = tempfile.mkstemp(suffix=ext)
+        with os.fdopen(fd, "wb") as out:
+            out.write(f.read())
+        paths.append(path)
+        stems.append(os.path.splitext(os.path.basename(f.filename))[0])
+    return paths, stems, None
+
+
 @app.route("/api/defaults")
 def defaults_route():
     """Parameter defaults straight from the dataclasses — the UI builds its
@@ -80,26 +174,39 @@ def defaults_route():
     tdef = TesterParams().to_dict()
     tdef["dash_values_mm"] = ", ".join(f"{x:g}" for x in tdef["dash_values_mm"])
     tdef["gap_values_mm"] = ", ".join(f"{x:g}" for x in tdef["gap_values_mm"])
-    return jsonify(flatten=FlattenParams().to_dict(), tester=tdef)
+    return jsonify(flatten={**FlattenParams().to_dict(), **SeparateParams().to_dict()}, tester=tdef)
 
 
 @app.route("/api/process", methods=["POST"])
 def process_route():
-    path, stem, err = _save_step_upload()
+    paths, stems, err = _save_uploads()
     if err:
         return err
     try:
         params = _params_from_form(request.form)
-        if not params.part_name:
-            params.part_name = stem
-        fp, geom = process(path, params)
+        sep = SeparateParams.from_dict({k: request.form.get(k) for k in request.form})
+        panels = None
+        if len(paths) > 1:
+            # combined bin: shared floor, so the panels are always separate
+            fp, geom = process_multi(paths, stems, params, sep)
+            panels = export_each_panel(fp, params, params.part_name)
+        else:
+            path, stem = paths[0], stems[0]
+            if not params.part_name:
+                params.part_name = stem
+            if sep.separate_panels:
+                fp, geom = process_separate(path, params, sep)
+                panels = export_each_panel(fp, params, params.part_name)
+            else:
+                fp, geom = process(path, params)
         preview = to_preview_svg(fp, geom, params)
         svg = to_svg(geom, params)
         dxf = to_dxf(geom, params)
     except Exception as e:  # surface geometry errors to the UI
         return jsonify(error=f"{type(e).__name__}: {e}"), 500
     finally:
-        os.unlink(path)
+        for x in paths:
+            os.unlink(x)
 
     return jsonify(
         preview=preview,
@@ -112,6 +219,7 @@ def process_route():
         shell_face_ids=fp.shell_face_ids,
         svg=svg,
         dxf=dxf,
+        **({"panels": panels} if panels else {}),
         **({"cut_segments": [{"panels": cut["panels"], "points": cut["points"].tolist()} for cut in geom.cut_segments]} if hasattr(geom, "cut_segments") else {}),
     )
 

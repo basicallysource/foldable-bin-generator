@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   BUILTIN_BINS,
+  BUILTIN_COMBOS,
   CadScene,
   Defaults,
   FormValues,
@@ -30,6 +31,7 @@ import {
 } from "@/lib/api";
 import { CheckField, Fieldset, Hint, SelectField, TextField } from "@/components/fields";
 import Modal from "@/components/Modal";
+import LayoutEditor, { type Layout } from "@/components/LayoutEditor";
 
 const RefoldViewer = dynamic(() => import("@/components/RefoldViewer"), { ssr: false });
 const CadViewer = dynamic(() => import("@/components/CadViewer"), { ssr: false });
@@ -47,6 +49,15 @@ function useFormValues() {
 }
 type FormApi = ReturnType<typeof useFormValues>;
 
+function parseLayout(s: string | undefined): Layout {
+  try {
+    const v = JSON.parse(s || "{}");
+    return v && typeof v === "object" ? (v as Layout) : {};
+  } catch {
+    return {};
+  }
+}
+
 export default function Page() {
   const [tab, setTab] = useState<Tab>("flatten");
   const [ready, setReady] = useState(false);
@@ -55,6 +66,8 @@ export default function Page() {
 
   // ---- shared model + results store --------------------------------------
   const [file, setFile] = useState<File | null>(null);
+  // further bins of a combined bin (shared floor); empty for a single bin
+  const [extra, setExtra] = useState<File[]>([]);
   const [result, setResult] = useState<ProcessResult | null>(null);
   const [status, setStatus] = useState<Status>({ msg: "", cls: "" });
   const [refold, setRefold] = useState<RefoldReport | null>(null);
@@ -76,15 +89,28 @@ export default function Page() {
   }, []);
 
   const pick = useCallback(
-    (f: File | undefined | null) => {
-      if (!f) return;
-      if (!/\.(step|stp|stl)$/i.test(f.name)) {
-        setStatus({ msg: `unsupported '${f.name}' — needs STEP or a floor-down faceted open-bin STL`, cls: "status-err" });
+    (picked: File | File[] | undefined | null) => {
+      const list = (Array.isArray(picked) ? picked : picked ? [picked] : []).filter(Boolean);
+      if (!list.length) return;
+      const f = list[0];
+      const bad = list.find((x) => !/\.(step|stp|stl)$/i.test(x.name));
+      if (bad) {
+        setStatus({ msg: `unsupported '${bad.name}' — needs STEP or a floor-down faceted open-bin STL`, cls: "status-err" });
+        return;
+      }
+      const combined = list.length > 1;
+      if (combined && list.some((x) => /\.stl$/i.test(x.name))) {
+        setStatus({ msg: "combined bins need STEP files (STL is single-bin only)", cls: "status-err" });
         return;
       }
       // per-file defaults: revert the previous file's overridden fields to the
       // global defaults, then apply this file's overrides on top
-      const ov: FormValues = /\.stl$/i.test(f.name) ? { seam_tab_count: "0", overlay_score: "false", shell: "outer", root: "largest" } : defaultOverridesFor(f.name);
+      const ov: FormValues = {
+        ...(/\.stl$/i.test(f.name) ? { seam_tab_count: "0", overlay_score: "false", shell: "outer", root: "largest" } : defaultOverridesFor(f.name)),
+        // a shared floor only exists as separate pieces
+        ...(combined ? { separate_panels: "true" } : {}),
+        panel_layout: "{}", // panel ids differ per model: drop manual placement
+      };
       flatten.setValues((p) => {
         const next = { ...p };
         for (const k of Object.keys(activeOverrides.current))
@@ -93,7 +119,12 @@ export default function Page() {
       });
       activeOverrides.current = ov;
       setFile(f);
-      setStatus({ msg: `loaded ${f.name}`, cls: "" });
+      setExtra(list.slice(1));
+      if (combined) setTab((t) => (t === "refold" ? "flatten" : t));
+      setStatus({
+        msg: `loaded ${list.map((x) => x.name).join(" + ")}`,
+        cls: "",
+      });
     },
     [flatten.setValues]
   );
@@ -105,7 +136,7 @@ export default function Page() {
     const t = setTimeout(async () => {
       setStatus({ msg: "flattening", cls: "status-busy" });
       try {
-        const r = await processStep(file, flatten.values);
+        const r = await processStep(file, flatten.values, extra);
         if (my !== seq.current) return; // a newer run superseded this one
         setResult(r);
         setStatus(
@@ -120,7 +151,7 @@ export default function Page() {
       }
     }, 350);
     return () => clearTimeout(t);
-  }, [ready, file, flatten.values]);
+  }, [ready, file, extra, flatten.values]);
 
   // ---- refold: runs when its tab is open and inputs changed ---------------
   const [refoldBusy, setRefoldBusy] = useState(false);
@@ -167,8 +198,14 @@ export default function Page() {
           </button>
           <button
             className={`tab${tab === "refold" ? " active" : ""}`}
-            disabled={!file}
-            title={file ? undefined : "load a model first"}
+            disabled={!file || extra.length > 0}
+            title={
+              !file
+                ? "load a model first"
+                : extra.length
+                  ? "refold check works on a single bin"
+                  : undefined
+            }
             onClick={() => setTab("refold")}
           >
             refold check
@@ -186,7 +223,7 @@ export default function Page() {
           <div className="placeholder">loading parameter defaults…</div>
         </div>
       ) : tab === "flatten" ? (
-        <FlattenPane api={flatten} file={file} pick={pick} result={result} status={status} />
+        <FlattenPane api={flatten} file={file} extra={extra} pick={pick} result={result} status={status} />
       ) : tab === "refold" ? (
         <RefoldPane report={refold} busy={refoldBusy} file={file} />
       ) : (
@@ -201,13 +238,15 @@ export default function Page() {
 function FlattenPane({
   api,
   file,
+  extra,
   pick,
   result,
   status,
 }: {
   api: FormApi;
   file: File | null;
-  pick: (f: File | undefined | null) => void;
+  extra: File[];
+  pick: (f: File | File[] | undefined | null) => void;
   result: ProcessResult | null;
   status: Status;
 }) {
@@ -242,7 +281,7 @@ function FlattenPane({
     onDrop: (e: React.DragEvent) => {
       e.preventDefault();
       set(false);
-      pick(e.dataTransfer.files?.[0]);
+      pick(Array.from(e.dataTransfer.files ?? []));
     },
   });
 
@@ -257,18 +296,32 @@ function FlattenPane({
               const name = e.target.value;
               if (!name) return;
               try {
-                pick(await loadBuiltinBin(name));
+                const combo = BUILTIN_COMBOS.find((c) => `combo:${c.label}` === name);
+                pick(
+                  combo
+                    ? await Promise.all(combo.files.map(loadBuiltinBin))
+                    : await loadBuiltinBin(name)
+                );
               } catch (err) {
                 console.error(err);
               }
             }}
           >
             <option value="">built-in bins…</option>
-            {BUILTIN_BINS.map((b) => (
-              <option key={b} value={b}>
-                {b.replace(/\.step$/, "").replace(/_/g, " ")}
-              </option>
-            ))}
+            <optgroup label="single bins">
+              {BUILTIN_BINS.map((b) => (
+                <option key={b} value={b}>
+                  {b.replace(/\.step$/, "").replace(/_/g, " ")}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="combined (shared floor + dividers)">
+              {BUILTIN_COMBOS.map((c) => (
+                <option key={c.label} value={`combo:${c.label}`}>
+                  {c.label}
+                </option>
+              ))}
+            </optgroup>
           </select>
           <div
             className={`filedrop${dragOver ? " over" : ""}`}
@@ -277,8 +330,12 @@ function FlattenPane({
           >
             {file ? (
               <>
-                <div className="name">{file.name}</div>
-                <div className="sub">{(file.size / 1024).toFixed(0)} kB — click to replace</div>
+                <div className="name">{[file, ...extra].map((f) => f.name).join(" + ")}</div>
+                <div className="sub">
+                  {extra.length
+                    ? `combined bin · ${extra.length + 1} files — click to replace`
+                    : `${(file.size / 1024).toFixed(0)} kB — click to replace`}
+                </div>
               </>
             ) : (
               <>
@@ -290,11 +347,16 @@ function FlattenPane({
               ref={fileInput}
               type="file"
               accept=".step,.stp,.stl"
+              multiple
               hidden
-              onChange={(e) => pick(e.target.files?.[0])}
+              onChange={(e) => pick(Array.from(e.target.files ?? []))}
             />
           </div>
           <Hint>STL: floor down, open roof/back, flat front (one or three panels). Sides fold from the floor; the front wraps from one side. No seam attachment is added.</Hint>
+          <Hint>
+            Pick or drop several neighbouring bin STEPs at once for a combined bin: one shared floor,
+            a single divider where two bins meet, every wall a separate piece.
+          </Hint>
           <button type="button" className="ghost" disabled={!file} onClick={openPreview}>
             preview 3D model
           </button>
@@ -306,6 +368,37 @@ function FlattenPane({
           <SelectField api={api} name="output_units" label="output units"
             options={[["mm", "mm"], ["in", "in"]]} />
           <TextField api={api} name="scale" label="extra scale" />
+        </Fieldset>
+
+        <Fieldset idx="2b ·" title="separate panels">
+          <CheckField api={api} name="separate_panels" label="cut panels separately" />
+          <Hint>
+            each panel is its own piece, joined by tabs and slots: the floor and the front take only
+            slots, the side walls (and dividers) only tabs. Joints at the angled front corners are
+            sized from the real corner. Uses the thickness above; no fold lines or fold
+            compensation (the &quot;corner tabs&quot; section below is ignored in this mode).
+          </Hint>
+          <TextField api={api} name="joint_tab_width_mm" label="tab width (mm)" />
+          <TextField api={api} name="joint_tab_gap_mm" label="tab gap (mm)" />
+          <TextField api={api} name="joint_tab_depth_factor" label="tab length ×t" />
+          <TextField api={api} name="joint_dovetail_mm" label="tab dovetail (mm)" />
+          <Hint>0 = straight, symmetric tabs; applies to every tab on the panels</Hint>
+          <TextField api={api} name="joint_slot_inset_factor" label="slot inset ×t" />
+          <TextField api={api} name="joint_slot_edge_margin_mm" label="slot edge margin (mm)" />
+          <Hint>
+            extra material between each slot and its panel edge; the slotted panel grows outward by
+            this much so the slot (and the wall) stays where it is. 0 = off
+          </Hint>
+          <TextField api={api} name="joint_slot_clearance_mm" label="slot clearance (mm)" />
+          <CheckField api={api} name="combine_front" label="one-piece front (combined bins)" />
+          <Hint>
+            combined bins: the front is a single piece with only slots; the dividers and outer walls
+            tab into it (front and floor take slots, walls only tabs). Off = one front wall per bin
+          </Hint>
+          <CheckField api={api} name="layout_align_to_bed" label="align panels to bed" />
+          <Hint>rotates each panel so its bounding box is parallel to the bed edges</Hint>
+          <TextField api={api} name="layout_gap_mm" label="panel spacing (mm)" />
+          <TextField api={api} name="layout_sheet_width_mm" label="sheet width (mm)" />
         </Fieldset>
 
         <Fieldset idx="3 ·" title="kerf">
@@ -372,7 +465,17 @@ function FlattenPane({
       <div className="stage">
         <div className={`view droppable${stageDrag ? " over" : ""}`} {...dropProps(setStageDrag)}>
           {result ? (
-            <div className="svgfill" dangerouslySetInnerHTML={{ __html: result.preview }} />
+            result.panels?.length ? (
+              <LayoutEditor
+                panels={result.panels}
+                width={result.width}
+                height={result.height}
+                layout={parseLayout(api.values.panel_layout)}
+                onChange={(l) => api.set("panel_layout", JSON.stringify(l))}
+              />
+            ) : (
+              <div className="svgfill" dangerouslySetInnerHTML={{ __html: result.preview }} />
+            )
           ) : (
             <div className="placeholder">
               drop a bin <b>.step / .stl</b> anywhere here
@@ -406,6 +509,22 @@ function FlattenPane({
                 ⬇ DXF
               </a>
             </>
+          )}
+          {result?.panels && (
+            <div className="panel-dl">
+              <span>download each panel:</span>
+              {result.panels.map((pn) => (
+                <span key={pn.fid} className="panel-dl-item">
+                  {pn.role} #{pn.fid} ({pn.width} × {pn.height} mm)
+                  <a className="dl-big" onClick={() => downloadText(pn.svg, `${pn.name}.svg`)}>
+                    ⬇ SVG
+                  </a>
+                  <a className="dl-big" onClick={() => downloadText(pn.dxf, `${pn.name}.dxf`)}>
+                    ⬇ DXF
+                  </a>
+                </span>
+              ))}
+            </div>
           )}
         </div>
       </div>
