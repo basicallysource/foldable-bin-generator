@@ -597,14 +597,23 @@ def build_multi_pattern(models, names, params, sp: SeparateParams):
                     if (j, fb) not in owner_of and (k, fa) not in owner_of \
                             and _same_wall(P, Q):
                         owner_of[(j, fb)] = (k, fa)
-    if not owner_of:
+    if not owner_of and len(models) > 1:
         warnings.append("no shared walls found between the bins — are they "
                         "exported in the same machine coordinates?")
 
     # front walls: one per bin, all on one plane (they meet on the dividers)
     dividers = set(owner_of) | set(owner_of.values())
     fronts = None
-    if sp.combine_front and owner_of:
+    if len(models) == 1:
+        # a single bin: its front is the wall hinged off a side wall (not the
+        # floor) — it takes slots, the side walls tab into it
+        fp0 = first[0]
+        hinged = {f.panel_b: f.panel_a for f in fp0.folds}
+        ff = next((q.fid for q in fp0.panels if q.role == "wall"
+                   and hinged.get(q.fid) not in (None, fp0.root_fid)), None)
+        if ff is not None:
+            fronts = [(0, ff)]
+    elif sp.combine_front and owner_of:
         for fa, P in walls[0]:
             if (0, fa) in dividers:
                 continue

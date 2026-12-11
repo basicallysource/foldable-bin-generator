@@ -63,8 +63,14 @@ def process_separate(path, params, sep):
     if not params.part_name:
         params.part_name = os.path.splitext(os.path.basename(path))[0]
     p = dataclasses.replace(params, fold_comp_factor=0.0)
-    fp = unfold_with_seams(load_model(path), p, sep)
-    sfp, warns = build_separate_pattern(fp, p.material_thickness_mm, sep)
+    model = load_model(path)
+    if path.lower().endswith((".step", ".stp")):
+        # same construction as combined bins: the front takes only slots, the
+        # side walls tab into it (corner cross-section joints)
+        sfp, warns = build_multi_pattern([model], [params.part_name], p, sep)
+    else:
+        fp = unfold_with_seams(model, p, sep)
+        sfp, warns = build_separate_pattern(fp, p.material_thickness_mm, sep)
     geom = build_geometry(sfp, p)
     # panels may be placed by hand, so the sheet is measured from the origin
     # (not from the panels' own minimum) to keep editor coordinates stable

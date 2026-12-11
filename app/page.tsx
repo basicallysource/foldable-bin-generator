@@ -373,10 +373,10 @@ function FlattenPane({
         <Fieldset idx="2b ·" title="separate panels">
           <CheckField api={api} name="separate_panels" label="cut panels separately" />
           <Hint>
-            each panel is its own piece; the folds become tab-and-slot joints (tabs on the wall,
-            slots in the floor). Uses the thickness above; no fold lines or fold compensation. The
-            front wall&apos;s corner tabs use these same settings (the &quot;corner tabs&quot; section
-            below is ignored in this mode).
+            each panel is its own piece, joined by tabs and slots: the floor and the front take only
+            slots, the side walls (and dividers) only tabs. Joints at the angled front corners are
+            sized from the real corner. Uses the thickness above; no fold lines or fold
+            compensation (the &quot;corner tabs&quot; section below is ignored in this mode).
           </Hint>
           <TextField api={api} name="joint_tab_width_mm" label="tab width (mm)" />
           <TextField api={api} name="joint_tab_gap_mm" label="tab gap (mm)" />
