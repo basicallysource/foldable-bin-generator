@@ -690,7 +690,8 @@ def build_multi_pattern(models, names, params, sp: SeparateParams):
                     continue
                 if int((np.abs(P @ nF - dF) < 0.05).sum()) >= 2:
                     meets.append((k, w, (k, w) in kept))
-        front, w = _merge_fronts(models, fps, items, fronts, meets, t, sp)
+        inside = [_face_poly3(models[k], floor_of(k)).mean(0) for k in range(len(models))]
+        front, w = _merge_fronts(models, fps, items, fronts, meets, inside, t, sp)
         warnings += w
 
     pid = lambda k, fid: fid if k == 0 else fid + 10000 * k
@@ -708,13 +709,41 @@ def build_multi_pattern(models, names, params, sp: SeparateParams):
     return out, warnings + more
 
 
-def _merge_fronts(models, fps, items, fronts, meets, t, sp):
+def _corner_joint(t, e, m, xf, w, nw, offsets):
+    """Cross-section of a wall meeting the front, in the plane perpendicular
+    to their shared edge e. Frame: x along the front into the piece (xf), y
+    along the front's outward normal (m), origin on the CAD corner line; the
+    front's material is y in [-t, 0]. The wall leaves the corner along w (its
+    plane, away from the edge); its faces sit at `offsets` along nw (outer
+    face 0 and inner face t, or ±t/2 for a centred divider). Because the cut
+    edge is square to the sheet, the two faces reach different depths at an
+    angled corner. Returns (r, depth, xa, xb): how far to pull the edge back
+    so NEITHER face enters the front, the tab length that keeps every face
+    behind the front's outside, and the x-span the tab occupies inside the
+    front (the slot it needs)."""
+    wy, wx = float(w @ m), float(w @ xf)
+    ny, nx = float(nw @ m), float(nw @ xf)
+    if wy > -0.2:                              # nearly parallel to the front
+        wy = -0.2
+    r = max((t + o * ny) / -wy for o in offsets)
+    depth = r - max(o * ny for o in offsets) / -wy
+    xs = []
+    for o in offsets:
+        for y in (-t, 0.0):
+            sd = (y - o * ny) / wy
+            xs.append(sd * wx + o * nx)
+    return r, depth, min(xs), max(xs)
+
+
+def _merge_fronts(models, fps, items, fronts, meets, inside, t, sp):
     """Union the bins' front walls (in the first one's 2D frame) into one
-    piece that only takes SLOTS, and give every wall meeting it TABS: the
-    wall's front edge pulls back to the front's inner face and its tabs pass
-    through the front. `meets` is [(bin, wall fid, centred)]: a divider's
-    slots sit on its line, an outer wall's `joint_slot_inset_factor * t`
-    inside the front's end. Edits items' walls in place. Returns
+    piece that only takes SLOTS, and give every wall meeting it TABS through
+    it. `meets` is [(bin, wall fid, centred)]: a divider (centred on its CAD
+    plane) gets slots on its line; an outer wall's slot is centred
+    `joint_slot_inset_factor * t` inside the front's end. The tab, pull-back
+    and slot come from the real corner cross-section (_corner_joint), so the
+    angled walls neither push the front out nor bind in the slot. `inside`
+    holds a point inside each bin. Edits items' walls in place. Returns
     ((shape, rings) or None, warnings)."""
     warnings = []
     k0, f0 = fronts[0]
@@ -731,12 +760,13 @@ def _merge_fronts(models, fps, items, fronts, meets, t, sp):
         warnings.append("front walls do not meet on the dividers — kept them separate")
         return None, warnings
     fc = np.asarray(front.centroid.coords[0])
+    front3 = np.vstack([_face_poly3(models[k], ff) for k, ff in fronts])
+    fc3 = front3.mean(0)
 
     nF, dF = _plane(_face_poly3(models[k0], f0))
-    depth = t * sp.joint_tab_depth_factor
     dt = sp.joint_dovetail_mm
-    half_w = t / 2.0 + sp.joint_slot_clearance_mm / 2.0
-    ext = sp.joint_slot_clearance_mm / 2.0
+    clr = sp.joint_slot_clearance_mm
+    ext = clr / 2.0
     for k, fa, centred in sorted(meets):
         # the wall's front edge, in 3D: its vertices on the front plane
         D3 = _face_poly3(models[k], fa)
@@ -747,9 +777,22 @@ def _merge_fronts(models, fps, items, fronts, meets, t, sp):
         E0, E1 = on[np.argmin(on @ axis)], on[np.argmax(on @ axis)]
         D0, D1 = fps[k].map3to2(fa, [E0, E1])
         F0, F1 = fps[k0].map3to2(f0, [E0, E1])
-        # meeting the front's inner face at the corner angle takes t/sin(angle)
+
+        # corner cross-section, in 3D
+        e = _unit(E1 - E0)
+        m = nF if (inside[k] - E0) @ nF < 0 else -nF       # front: outward
+        xf = fc3 - E0
+        xf = _unit(xf - (xf @ e) * e - (xf @ m) * m)        # along the front, inward
+        wv = D3.mean(0) - E0
         nW, _ = _plane(D3)
-        r = t / max(float(np.linalg.norm(np.cross(nW, nF))), 0.2)
+        wv = _unit(wv - (wv @ e) * e - (wv @ nW) * nW)      # along the wall, away
+        nw = nW if (inside[k] - E0) @ nW > 0 else -nW       # wall slab side
+        offsets = (-t / 2.0, t / 2.0) if centred else (0.0, t)
+        r, depth, xa, xb = _corner_joint(t, e, m, xf, wv, nw, offsets)
+        depth *= sp.joint_tab_depth_factor
+        # slot position across the front: a divider stays on its line; an
+        # outer wall moves in so its slot is centred at the inset
+        shift = 0.0 if centred else sp.joint_slot_inset_factor * t - (xa + xb) / 2.0
 
         # wall: retract the front edge by r
         role, shape, drings = items[k][fa]
@@ -775,7 +818,7 @@ def _merge_fronts(models, fps, items, fronts, meets, t, sp):
         uF = _unit(F1 - F0)
         nF2 = np.array([-uF[1], uF[0]])
         if (fc - F0) @ nF2 < 0:
-            nF2 = -nF2                          # into the front piece
+            nF2 = -nF2                          # into the front piece (= xf)
         cover = LineString([F0 - uF * 1e3, F1 + uF * 1e3]).intersection(
             front.buffer(-1e-4))
         pts = np.asarray([c for g in getattr(cover, "geoms", [cover]) for c in g.coords])
@@ -783,14 +826,14 @@ def _merge_fronts(models, fps, items, fronts, meets, t, sp):
             lF = (pts - F0) @ uF
             lo, hi = max(lo, float(lF.min())), min(hi, float(lF.max()))
         spans = _tab_spans(lo, hi, sp.joint_tab_width_mm, sp.joint_tab_gap_mm)
-        off = 0.0 if centred else sp.joint_slot_inset_factor * t
 
         new = clipped
         for l0, l1 in spans:
-            a0 = F0 + uF * (l0 - ext) + nF2 * off
-            a1 = F0 + uF * (l1 + ext) + nF2 * off
-            slot = np.array([a0 - nF2 * half_w, a1 - nF2 * half_w,
-                             a1 + nF2 * half_w, a0 + nF2 * half_w])
+            a0 = F0 + uF * (l0 - ext)
+            a1 = F0 + uF * (l1 + ext)
+            x0, x1 = xa + shift - clr / 2.0, xb + shift + clr / 2.0
+            slot = np.array([a0 + nF2 * x0, a1 + nF2 * x0,
+                             a1 + nF2 * x1, a0 + nF2 * x1])
             if not front.buffer(1e-6).contains(Polygon(slot)):
                 warnings.append(f"{role} #{fa}: front tab at {l0 - lo:.0f} mm dropped "
                                 "(its slot falls outside the front)")
